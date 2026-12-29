@@ -39,9 +39,10 @@ from PIL import Image
 
 src = Path(sys.argv[1])
 out = Path(sys.argv[2])
+resample = getattr(Image, "Resampling", Image).LANCZOS
 with Image.open(src) as img:
     for sz in (256, 512):
-        resized = img.resize((sz, sz), Image.Resampling.LANCZOS)
+        resized = img.resize((sz, sz), resample)
         resized.save(out / f"markit-{sz}.png")
 PY
 elif command -v convert >/dev/null 2>&1; then
