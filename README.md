@@ -6,11 +6,11 @@
 
 ## 安装与使用
 
-- **Windows**：下载 `Markit-0.9.0-win-x64-setup.exe` 安装（可选桌面快捷方式及 `.md` 文件关联），或解压 `Markit-0.9.0-win-x64-portable.zip` 直接运行 `Markit.exe`（可在「外观与设置 → 文件关联」免管理员注册）。
-- **macOS（Apple Silicon + Intel 通用版）**：下载 `Markit-0.9.0-macos-universal.dmg`，将 `Markit.app` 拖入「应用程序」文件夹。首次打开如提示未签名，请在「系统设置 → 隐私与安全性」中选择「仍要打开」或右键「打开」。
+- **Windows**：下载 `Markit-0.9.1-win-x64-setup.exe` 安装（可选桌面快捷方式及 `.md` 文件关联），或解压 `Markit-0.9.1-win-x64-portable.zip` 直接运行 `Markit.exe`（可在「外观与设置 → 文件关联」免管理员注册）。
+- **macOS（Apple Silicon + Intel 通用版）**：下载 `Markit-0.9.1-macos-universal.dmg`，将 `Markit.app` 拖入「应用程序」文件夹。首次打开如提示未签名，请在「系统设置 → 隐私与安全性」中选择「仍要打开」或右键「打开」。
 - **Linux（`x86_64`，Wayland + X11）**：
-  - Debian/Ubuntu 安装包：`sudo apt install ./Markit-0.9.0-linux-x86_64.deb`（包含桌面图标、MIME XML 与 `.md` 文件关联）。
-  - 便携版：解压 `Markit-0.9.0-linux-x86_64.tar.gz` 后直接运行 `./Markit`，或执行 `./install.sh` 安装到 `~/.local`。基于 Ubuntu 22.04（glibc 2.35+）构建，运行时需要 Vulkan 或 EGL 驱动。
+  - Debian/Ubuntu 安装包：`sudo apt install ./Markit-0.9.1-linux-x86_64.deb`（包含桌面图标、MIME XML 与 `.md` 文件关联）。
+  - 便携版：解压 `Markit-0.9.1-linux-x86_64.tar.gz` 后直接运行 `./Markit`，或执行 `./install.sh` 安装到 `~/.local`。基于 Ubuntu 22.04（glibc 2.35+）构建，运行时需要 Vulkan 或 EGL 驱动。
 
 ## 功能亮点
 

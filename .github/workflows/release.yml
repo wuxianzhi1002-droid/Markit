@@ -93,7 +93,7 @@ jobs:
             target/Markit-*-win-x64-portable.zip
 
   build-macos:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -114,6 +114,9 @@ jobs:
 
       - name: Run unit tests
         run: cargo test --locked
+
+      - name: Verify macOS CoreText text rendering
+        run: cargo test --locked --test macos_text_system
 
       - name: Build macOS Universal DMG
         run: bash installer/build-macos-dmg.sh "${{ steps.meta.outputs.version }}"
@@ -165,6 +168,9 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
+      - name: Verify macOS CoreText text rendering
+        run: cargo test --locked --test macos_text_system
+
       - name: Build release binary
         run: cargo build --release --locked
 
@@ -214,15 +220,10 @@ jobs:
           - **Linux x86_64 安装包（Debian/Ubuntu）**：\`Markit-${VER}-linux-x86_64.deb\`（\`sudo apt install ./Markit-${VER}-linux-x86_64.deb\`，含桌面图标与 \`.md\` 关联）
           - **Linux x86_64 便携版**：\`Markit-${VER}-linux-x86_64.tar.gz\`（解压运行 \`./Markit\`，或执行 \`./install.sh\` 安装到 \`~/.local\`；支持 Wayland 与 X11，需 glibc 2.35+ 与 Vulkan/EGL 运行时）
 
-          ### 本版改进（v0.9.0）
-          - **多标签页**：打开单个文件时自动隐藏标签栏保持极简 34 px 顶栏，打开第 2 个文档起显示 28 px 标签条（未保存圆点、中键关闭、\`+\`、\`Ctrl+Tab\` / \`Ctrl+W\`）。打开文件优先切换已开标签或复用空白标签，否则在当前窗口新开标签；\`Ctrl+T\` 新建标签页，\`Ctrl+N\` 新建独立窗口。
-          - **纯图标工具栏与 110% 图标视觉缩放**：顶栏与菜单线性图标统一放大至 110%，目录使用 \`panel-left\`，悬停高亮并显示原生 Tooltip 名称与快捷键。
-          - **视图模式下拉菜单 & 左右分屏互换**：阅读 / 源码编辑 / 同步预览收进同一个图标下拉菜单；同步预览模式下右侧出现独立 \`⇄\` 互换按钮，一键切换「左预览 / 右源码」与「左源码 / 右预览」并持久化。
-          - **悬停式「最近打开 ›」子菜单**：支持清空全部最近记录，以及禁用 / 重新启用最近记录功能。
-          - **480 px 窄版外观与设置弹窗 + 本机字体选择 + 实时预览**：去除冗余说明文案，提供 4 套可视化主题色块卡片与顶部「恢复默认」；下方左右对齐「字体」（中文 / 西文 / 代码本机字体搜索选择器，支持 GPUI \`FontFallbacks\` 混排回退与 PDF 导出字体栈同步）与「字号」（正文字号 / 行高 / 段距，代码字号与正文字号统一）；内置全宽「阅读 / 源码」实时预览卡片。
-          - **纯 Rust Mermaid 原生渲染**：内置 \`mermaid-rs-renderer\`（无浏览器 / Node.js），支持图表与源码切换、点击黑罩看图器缩放平移、右键复制图片或源码以及 PDF 矢量 SVG 内联导出。
-          - **分平台文件关联**：Windows 支持无管理员权限 HKCU \`RegisteredApplications\` 注册并跳转默认应用设置（安装包亦补齐）；macOS \`Info.plist\` 补齐 Markdown UTI 声明；Linux \`.deb\` / \`install.sh\` 补齐 \`/usr/share/mime/packages/markit.xml\` 与 \`xdg-mime\` 设置入口。
-          - **自定义 CSS 文档**：新增 [docs/CUSTOM_CSS.md](https://github.com/wuxianzhi1002-droid/Markit/blob/main/docs/CUSTOM_CSS.md)，完整说明 PDF 导出 DOM 选择器并提供 4 套即贴即用打印模板。
+          ### 本版改进（v0.9.1）
+          - **修复 macOS 中英文文字空白不显示**：为 \`gpui_platform_macos\` 启用缺失的 \`font-kit\` 特性（此前编译进了 \`NoopTextSystem\`，导致界面与正文所有文字均未渲染），默认正文字体改用 GPUI 标准别名 \`.SystemUIFont\`，确保 CoreText 原生中文回退正常工作。
+          - **优化 macOS 字体选择器与 CI 实测校验**：过滤 macOS 内部点号开头的私有字体族并补齐 \`Songti SC\` / \`Kaiti SC\` / \`Heiti SC\` 推荐项；新增 \`macos_text_system\` 集成测试，在 macOS CI 上实际验证 \`M\` 与 \`中\` 的 CoreText 光栅化输出非空。
+          - **保留 v0.9.0 全部功能**：多标签页（\`Ctrl+T\` / \`⌘T\`）、\`Ctrl+N\` / \`⌘N\` 独立窗口、110% 放大纯图标顶栏与 Tooltip、统一视图下拉与左右分屏互换、悬停式「最近打开 ›」、480 px 窄版外观与设置弹窗（本机字体搜索 + 实时阅读/源码预览）、纯 Rust Mermaid 渲染、分平台文件关联及 [docs/CUSTOM_CSS.md](https://github.com/wuxianzhi1002-droid/Markit/blob/main/docs/CUSTOM_CSS.md)。
 
           Windows / macOS 安装包未做商业代码签名。
           EOF

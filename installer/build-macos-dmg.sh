@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.9.0}"
+VERSION="${1:-0.9.1}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
@@ -26,6 +26,7 @@ lipo -create \
   "$TARGET_DIR/x86_64-apple-darwin/release/Markit" \
   -output "$APP_BUNDLE/Contents/MacOS/Markit"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Markit"
+lipo -info "$APP_BUNDLE/Contents/MacOS/Markit"
 
 echo "==> Generating Markit.icns"
 SRC_PNG="$ROOT_DIR/assets/markit-1024.png"

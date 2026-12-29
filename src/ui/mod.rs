@@ -981,7 +981,8 @@ impl MarkItApp {
 
     pub fn ensure_installed_fonts(&mut self, window: &Window) {
         if self.installed_fonts.is_none() {
-            let names = window.text_system().all_font_names();
+            let mut names = window.text_system().all_font_names();
+            names.retain(|name| !name.starts_with('.'));
             self.installed_fonts = Some(Arc::new(names));
         }
     }

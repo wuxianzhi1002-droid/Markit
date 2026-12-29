@@ -973,6 +973,9 @@ fn recommended_fonts(slot: FontSlot) -> &'static [&'static str] {
             "FangSong",
             "KaiTi",
             "Hiragino Sans GB",
+            "Songti SC",
+            "Kaiti SC",
+            "Heiti SC",
             "WenQuanYi Micro Hei",
         ],
         FontSlot::Latin => &[

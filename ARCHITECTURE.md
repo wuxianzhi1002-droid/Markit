@@ -1,8 +1,8 @@
-# Markit 软件架构文档（v0.9.0 · GPUI 0.3.0）
+# Markit 软件架构文档（v0.9.1 · GPUI 0.3.0）
 
 > 独立仓库：`https://github.com/wuxianzhi1002-droid/Markit`（默认分支：`main`）
 >
-> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构，在 v0.8.3 基础上新增**多标签页（`TabState`）**、**纯 Rust Mermaid 渲染（`src/mermaid.rs`）**、**纯图标顶栏（110%）与原生 Tooltip**、**统一视图模式下拉与左右互换**、**悬停式最近打开管理子菜单**、**480 px 窄版外观与设置弹窗（色块卡片 + 本机字体搜索选择 + 实时阅读/源码预览）**、**分平台文件关联（`src/assoc.rs`）**以及 **[docs/CUSTOM_CSS.md](docs/CUSTOM_CSS.md)**。
+> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构，在 v0.9.0 基础上为 `gpui_platform_macos` 启用 `font-kit` 特性以修复 macOS CoreText 文字渲染（新增 `tests/macos_text_system.rs` CI 实测），此前已合入**多标签页（`TabState`）**、**纯 Rust Mermaid 渲染（`src/mermaid.rs`）**、**纯图标顶栏（110%）与原生 Tooltip**、**统一视图模式下拉与左右互换**、**悬停式最近打开管理子菜单**、**480 px 窄版外观与设置弹窗（色块卡片 + 本机字体搜索选择 + 实时阅读/源码预览）**、**分平台文件关联（`src/assoc.rs`）**以及 **[docs/CUSTOM_CSS.md](docs/CUSTOM_CSS.md)**。
 
 ---
 

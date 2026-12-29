@@ -61,8 +61,8 @@ fn main() {
     let rc = format!(
         r#"{icon_line}1 24 "{manifest_escaped}"
 1 VERSIONINFO
-FILEVERSION 0,9,0,0
-PRODUCTVERSION 0,9,0,0
+FILEVERSION 0,9,1,0
+PRODUCTVERSION 0,9,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -75,11 +75,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Markit"
       VALUE "FileDescription", "Markit"
-      VALUE "FileVersion", "0.9.0.0"
+      VALUE "FileVersion", "0.9.1.0"
       VALUE "InternalName", "Markit"
       VALUE "OriginalFilename", "Markit.exe"
       VALUE "ProductName", "Markit"
-      VALUE "ProductVersion", "0.9.0.0"
+      VALUE "ProductVersion", "0.9.1.0"
     END
   END
   BLOCK "VarFileInfo"

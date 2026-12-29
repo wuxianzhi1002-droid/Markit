@@ -1,6 +1,6 @@
 [package]
 name = "markit"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -9,6 +9,11 @@ description = "Markit — a fast native Markdown reader and editor"
 [[bin]]
 name = "Markit"
 path = "src/main.rs"
+
+[[test]]
+name = "macos_text_system"
+path = "tests/macos_text_system.rs"
+harness = false
 
 [dependencies]
 anyhow = "1"
@@ -32,7 +37,7 @@ url = "2.5"
 gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform_macos = { version = "0.3.0", default-features = false }
+gpui_platform_macos = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 
 [target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
 gpui_platform_linux = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }

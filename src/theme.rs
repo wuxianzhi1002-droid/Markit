@@ -545,7 +545,7 @@ fn default_body_font() -> SharedString {
     if cfg!(target_os = "windows") {
         SharedString::from("Segoe UI")
     } else if cfg!(target_os = "macos") {
-        SharedString::from(".AppleSystemUIFont")
+        SharedString::from(".SystemUIFont")
     } else {
         SharedString::from(".SystemUIFont")
     }
