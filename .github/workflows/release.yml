@@ -1,0 +1,172 @@
+name: Release Markit
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargo = Get-Content "Cargo.toml" -Raw
+          if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+          } else {
+            throw "Could not parse version from Cargo.toml"
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Stage Windows release files
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "target/release-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "target/release/Markit.exe" $stage
+          Copy-Item "README.md" $stage
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" $stage }
+          $zip = "target/Markit-${{ steps.meta.outputs.version }}-win-x64-portable.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              choco install innosetup -y --no-progress
+              if (-not (Test-Path $iscc)) {
+                throw "Inno Setup 6 ISCC.exe not found after install"
+              }
+            }
+          }
+          "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build Windows installer (.exe)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $PWD "target/installer"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          & $env:ISCC_PATH `
+            "/DMyAppVersion=${{ steps.meta.outputs.version }}" `
+            "/DStageDir=$PWD\target\release-stage" `
+            "/DOutputDir=$outDir" `
+            "installer/markit.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with code $LASTEXITCODE" }
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: markit-windows
+          path: |
+            target/installer/Markit-*-win-x64-setup.exe
+            target/Markit-*-win-x64-portable.zip
+
+  build-macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version
+        id: meta
+        run: |
+          VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable with macOS universal targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build macOS Universal DMG
+        run: bash installer/build-macos-dmg.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: markit-macos
+          path: target/Markit-*-macos-universal.dmg
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Inspect artifacts
+        run: ls -lh dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          cat > release-notes.md <<EOF
+          **Markit ${VER}** — 基于 **GPUI 0.3.0** 的纯 Rust 原生 Markdown 阅读与编辑器（独立新仓库 [Markit](https://github.com/wuxianzhi1002-droid/Markit)，无 Electron / WebView2 / 内置字体依赖）。
+
+          ### 下载
+          - **Windows x64 安装包**：\`Markit-${VER}-win-x64-setup.exe\`（支持可选桌面快捷方式与 \`.md\` 文件关联）
+          - **Windows x64 便携版**：\`Markit-${VER}-win-x64-portable.zip\`（解压运行 \`Markit.exe\`）
+          - **macOS 通用安装包（Apple Silicon + Intel）**：\`Markit-${VER}-macos-universal.dmg\`（拖入 Applications 即可；首次打开若提示未签名，请在「隐私与安全性」中允许打开或右键打开）
+
+          ### 本版改进（基于 v0.8.0 GPUI 架构）
+          - **修复表格截断与行内 LaTeX 公式强制换行**：新增 \`InlineFlowElement\` 行内混排流式布局，公式后文字直接同行续排、表格列宽内自然折行并自动撑高行高，同时保留跨公式拖选复制、链接点击与右键复制 LaTeX。
+          - **新增右侧进度滑动条**：阅读/预览与源码编辑区均增加细长圆角垂直进度条，支持拖动滑块与点击轨道跳转，内容不足一屏时自动隐藏。
+          - **同步预览改为「左预览、右编辑」+ 源码区自适应软换行**：编辑区改为变高 \`WrappedLine\` 自动折行，窗口或分屏比例调整时实时重排，并补齐代码块/公式语法底色。
+          - **彻底移除 Arke 集成**：删除设置项、菜单项与 \`arke.rs\`，同时移除直接 \`windows\` crate 依赖；图片定位统一使用系统原生文件管理器。
+          - **合并「新建 / 新开窗口」（\`Ctrl+N\` / \`⌘N\`）与多窗口打开**：无路径新建文档按 \`Ctrl+S\` 自动弹出另存为；每次打开新 \`.md\` 文件默认独立新开窗口（当前窗口为空白未编辑状态时直接复用）。
+          - **目录自适应换行**：拖动调整目录宽度时，长标题自动折行并实时重算高度。
+          - **点击顶部居中路径复制完整路径**：两侧空白区域继续支持拖动窗口与双击最大化。
+          - **统一右上角窗口控制按钮与自绘矢量 SVG 图标**：最小化、最大化/还原、关闭按钮统一为 \`34×26 px\` 与等线宽 \`12×12\` 矢量图标。
+
+          安装包均未做商业代码签名。
+          EOF
+          mapfile -t ASSETS < <(find dist -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.dmg' \) | sort)
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --title "Markit ${VER}" \
+            --notes-file release-notes.md
