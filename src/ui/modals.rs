@@ -317,9 +317,15 @@ impl Render for FindInput {
     }
 }
 
-pub fn render_file_menu(app: &MarkItApp, cx: &mut Context<MarkItApp>) -> impl IntoElement {
+pub fn render_file_menu(
+    app: &MarkItApp,
+    window: &Window,
+    cx: &mut Context<MarkItApp>,
+) -> impl IntoElement {
     let theme = &app.theme;
     let recent = app.recent.paths.clone();
+    let vp_h = f32::from(window.viewport_size().height);
+    let max_recent = (((vp_h - 220.0) / 40.0).floor() as usize).clamp(3, 10);
 
     let item = |id: &'static str, label: &'static str, shortcut: &'static str| {
         div()
@@ -357,7 +363,7 @@ pub fn render_file_menu(app: &MarkItApp, cx: &mut Context<MarkItApp>) -> impl In
         .absolute()
         .left(px(12.0))
         .top(px(36.0))
-        .w(px(280.0))
+        .w(px(308.0))
         .p(px(6.0))
         .rounded(px(10.0))
         .bg(theme.modal_bg)
@@ -421,27 +427,49 @@ pub fn render_file_menu(app: &MarkItApp, cx: &mut Context<MarkItApp>) -> impl In
         } else {
             recent
                 .into_iter()
-                .take(10)
+                .take(max_recent)
                 .enumerate()
                 .map(|(ix, path)| {
-                    let label = crate::document::short_path(&path, 2);
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let parent_dir = crate::document::short_parent_dir(&path, 2, 40);
                     let p_open = path.clone();
                     div()
                         .id(ElementId::Name(SharedString::from(format!("fm-rec-{ix}"))))
                         .w_full()
                         .px(px(12.0))
-                        .py(px(5.0))
+                        .py(px(4.5))
                         .rounded(px(5.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.text)
-                        .truncate()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
                         .cursor(CursorStyle::PointingHand)
                         .hover(|s| s.bg(theme.hover_bg))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.file_menu_open = false;
                             this.request_open_path(p_open.clone(), window, cx);
                         }))
-                        .child(SharedString::from(label))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(SharedString::from(file_name)),
+                        )
+                        .when(!parent_dir.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted)
+                                    .truncate()
+                                    .child(SharedString::from(parent_dir)),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect()

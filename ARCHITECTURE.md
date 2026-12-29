@@ -1,8 +1,8 @@
-# Markit 软件架构文档（v0.8.1 · GPUI 0.3.0）
+# Markit 软件架构文档（v0.8.2 · GPUI 0.3.0）
 
 > 独立仓库：`https://github.com/wuxianzhi1002-droid/Markit`（默认分支：`main`）
 >
-> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构迭代，完整移除 Arke 集成，重做行内公式混排、自适应表格、双侧滚动条、左预览右软换行编辑分屏、统一自绘 SVG 窗口控制与多窗口打开流程。
+> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构迭代：打开文件默认复用当前窗口（仅「新建 / 新开窗口」开新窗口），目录 H1–H6 逐级区分字号/字重/色调，修复全屏与空白处拖选跳至文末的问题，并将最近打开与顶栏路径改为优先保留完整文件名。
 
 ---
 
@@ -17,10 +17,10 @@
 | 运行时 CSS 解析 | `css.rs`（1,307 行） | **已删除** | 结构化 JSON `ThemeConfig`；`custom.css` 仅透传 PDF 导出 |
 | 原生文件对话框 | `dialogs.rs`（577 行 COM / `osascript`） | **已删除** | 统一走 GPUI 异步 `prompt_for_paths` / `prompt_for_new_path` |
 | Arke 集成 | 默认自动调用（1.5s 子进程） | 默认关闭（可选开关） | **已完全移除**（删除 `arke.rs` 与直接 `windows` 依赖） |
-| 窗口模式 | 单窗口 | 单窗口 | **多窗口**（打开 `.md` 默认新开窗口，空白窗口复用） |
+| 窗口模式 | 单窗口 | 单窗口 | **打开复用当前窗口，仅「新建」开新窗口**（带未保存保护） |
 | Release 优化等级 | `opt-level = "s"` | **`opt-level = 3`** | **`opt-level = 3`** |
 | 源码规模 | 15 个 `src/*.rs` + `build.rs` | 17 个 `src/*.rs` + `build.rs` | **17 个 `src/*.rs` + `build.rs`**（删除 `arke.rs`，新增 `ui/scrollbar.rs`） |
-| 自动化测试 | 35 项 | 28 项（0 警告） | **28 项（0 警告）**（含多窗口、UTF-8 切片、跨公式选区、IME、PDF） |
+| 自动化测试 | 35 项 | 28 项（0 警告） | **31 项（0 警告）**（含打开复用/未保存保护、目录层级、视口命中测试、文件名优先缩略） |
 
 ---
 
@@ -103,23 +103,19 @@ flowchart TD
 
 ---
 
-## 4. v0.8.1 关键设计改进（保持 GPUI 0.3.0 架构不变）
+## 4. v0.8.1 → v0.8.2 关键设计改进（保持 GPUI 0.3.0 架构不变）
 
-1. **行内混排引擎 `InlineFlowElement`**：
-   - 使用 `window.request_measured_layout` + `text_system().shape_text(...)` + `ShapedLine::paint_background` / `paint` + `window.paint_svg(...)` 将文字与行内 SVG 公式放在同一文本流中自动折行，彻底消除公式后强制换行和右侧文字截断。
-   - 配合 `HitTarget::ShapedSlice` 与 `window.on_mouse_event`，支持跨换行片段的拖选复制、公式右键复制 LaTeX 与链接点击。
-2. **自适应列宽浅灰线框表格**：
-   - 移除单元格 `.overflow_hidden()` 裁剪，提升首选列宽上限至 `340.0 * zoom`，确保多列科研表格第一列长标题与表头公式完整呈现。
-3. **双侧竖向进度滚动条 `src/ui/scrollbar.rs`**：
-   - 统一封装 GPUI `ListState` 滚动条组件（处理 `max_offset_for_scrollbar().y` 为正、`scroll_px_offset_for_scrollbar().y` 为负的符号约定），支持自动隐藏、点击跳转与拖拽，接入阅读预览与编辑器两侧。
-4. **左预览右软换行编辑分屏**：
-   - 同步预览切换为左侧实时预览、右侧编辑器；编辑器由定高行改为变高 `ListState` + `WrappedLine` 软换行，并调用 `wrapped.paint_background(...)` 完整恢复代码块、行内代码与公式背景着色。
-5. **多窗口与合并「新建 / 新开窗口」**：
-   - 文件菜单合并为「新建 / 新开窗口」（统一快捷键 `Ctrl+N` / `⌘N`）；未命名文档按 `Ctrl+S` 自动拉起原生另存为弹窗。
-   - 双击或打开已有 `.md` 默认新开独立窗口，仅当当前窗口完全空白、未修改且处于阅读模式时复用。
-6. **顶栏细节与完全去 Arke 化**：
-   - 居中文件路径点击即复制完整路径；窗口最小化/最大化/还原/关闭改为统一 `34×26 px` 按钮与自绘 `12×12` 单色 SVG 图标。
-   - 删除 `src/arke.rs`、设置界面 Arke 开关及 `Cargo.toml` 直接 `windows` crate 依赖。
+1. **打开文件复用当前窗口，仅「新建」开新窗口**：
+   - `PendingAction` 扩展为 `Close` / `OpenDialog` / `OpenPath(PathBuf)`；打开菜单、最近记录、拖拽和系统关联打开（`on_open_urls`）统一走当前窗口并受未保存确认保护；`Ctrl+N` / `⌘N`（`新建 / 新开窗口`）始终打开新的独立编辑窗口。
+2. **目录层级字号 / 字重 / 色调区分**：
+   - `outline_item_style(depth, outline_width)` 为 H1–H6 定义递减字号（15.0 → 10.8 px）、字重（Bold → Semibold → Medium → Normal）、色调与窄宽度缩进上限，同时保持自适应换行。
+3. **修复全屏与空白处拖选跳转到文末**：
+   - `HitRegistry` 增加 `begin_frame(viewport)` 按帧清理与视口裁剪（通过 `HitRegistryReset`、`SectionHitScope` 与 `TextHitRecorder` 在 `prepaint` 阶段注册，避免 GPUI overdraw 测量污染）。
+   - 空白区 `hit_test` 改为先精确命中、再按 `(dy, dx)` 字典序匹配同行最近可见片段，并将编辑器 `line_layouts` 改为 `EditorLayoutReset` 按帧清空，同时补充 `pressed_button` 与 `on_mouse_up_out` 防护。
+4. **最近打开与顶栏路径优先保留文件名**：
+   - `document.rs` 新增 `short_parent_dir` 与 `short_path_keep_filename`；`render_file_menu` 将最近打开改为双行显示（首行完整文件名、次行缩略父目录），动态按窗口高度限制条目数。
+5. **延续 v0.8.1 基础能力**：
+   - `InlineFlowElement` 行内混排、自适应浅灰线框表格、`scrollbar.rs` 双侧竖向滚动条、左预览右软换行编辑分屏、统一 `34×26 px` 自绘 SVG 窗口控制按钮、彻底去 Arke 化。
 
 ---
 

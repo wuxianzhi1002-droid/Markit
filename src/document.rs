@@ -170,11 +170,11 @@ impl Document {
             .into_owned()
     }
 
-    pub fn short_path(&self, max_parents: usize) -> String {
+    pub fn titlebar_path(&self) -> String {
         if !self.is_open() {
             return "Markit".to_owned();
         }
-        short_path(&self.path, max_parents)
+        short_path_keep_filename(&self.path, 3, 56)
     }
 
     pub fn dirty(&self) -> bool {
@@ -224,6 +224,7 @@ impl Document {
     }
 }
 
+#[cfg(test)]
 pub fn short_path(path: &Path, max_parents: usize) -> String {
     use std::path::Component;
     let filename = path
@@ -256,6 +257,138 @@ pub fn short_path(path: &Path, max_parents: usize) -> String {
     }
     parts.push(filename);
     parts.join(std::path::MAIN_SEPARATOR_STR)
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn parent_components(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    parent
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(prefix.as_os_str().to_string_lossy().into_owned()),
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn truncate_segment_middle(s: &str, max_cols: usize) -> String {
+    if str_display_width(s) <= max_cols {
+        return s.to_owned();
+    }
+    if max_cols <= 2 {
+        return "…".to_owned();
+    }
+    let budget = max_cols.saturating_sub(2);
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if head_w + w > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_w += w;
+    }
+
+    let mut tail_rev = Vec::new();
+    let mut tail_w = 0usize;
+    for ch in s.chars().rev() {
+        let w = char_display_width(ch);
+        if tail_w + w > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_w += w;
+    }
+    let tail: String = tail_rev.into_iter().rev().collect();
+    format!("{head}…{tail}")
+}
+
+/// Shortens only the parent directory path while keeping the nearest folder recognizable.
+pub fn short_parent_dir(path: &Path, max_parents: usize, max_cols: usize) -> String {
+    if max_parents == 0 {
+        return String::new();
+    }
+    let parents = parent_components(path);
+    if parents.is_empty() {
+        return String::new();
+    }
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let mut take = parents.len().min(max_parents);
+    loop {
+        let dropped = parents.len() > take;
+        let mut parts = Vec::with_capacity(take + usize::from(dropped));
+        if dropped {
+            parts.push("…".to_owned());
+        }
+        parts.extend_from_slice(&parents[parents.len() - take..]);
+        let joined = parts.join(sep);
+        if str_display_width(&joined) <= max_cols {
+            return joined;
+        }
+        if take == 1 {
+            let prefix = if dropped { format!("…{sep}") } else { String::new() };
+            let remain = max_cols.saturating_sub(str_display_width(&prefix));
+            let last = truncate_segment_middle(&parents[parents.len() - 1], remain);
+            return format!("{prefix}{last}");
+        }
+        take -= 1;
+    }
+}
+
+/// Shortens a file path by trimming ancestor directories first so the full filename stays visible.
+pub fn short_path_keep_filename(path: &Path, max_parents: usize, max_cols: usize) -> String {
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    if max_parents == 0 {
+        return filename;
+    }
+    let parents = parent_components(path);
+    if parents.is_empty() {
+        return filename;
+    }
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let file_cols = str_display_width(&filename);
+    let mut take = parents.len().min(max_parents);
+    loop {
+        let dropped = parents.len() > take;
+        let mut parts = Vec::with_capacity(take + 1 + usize::from(dropped));
+        if dropped {
+            parts.push("…".to_owned());
+        }
+        parts.extend_from_slice(&parents[parents.len() - take..]);
+        parts.push(filename.clone());
+        let joined = parts.join(sep);
+        if str_display_width(&joined) <= max_cols {
+            return joined;
+        }
+        if take == 1 {
+            let prefix = if dropped { format!("…{sep}") } else { String::new() };
+            let avail = max_cols.saturating_sub(file_cols + str_display_width(&prefix) + 1);
+            if avail >= 6 {
+                let last = truncate_segment_middle(&parents[parents.len() - 1], avail);
+                return format!("{prefix}{last}{sep}{filename}");
+            }
+            return format!("…{sep}{filename}");
+        }
+        take -= 1;
+    }
 }
 
 fn normalize_windows_path(path: PathBuf) -> PathBuf {
@@ -367,5 +500,21 @@ mod tests {
                 r"…\a\b\c\report.md"
             );
         }
+    }
+
+    #[test]
+    fn recent_and_titlebar_shortening_prioritizes_filename() {
+        let deep = Path::new(
+            "root/very-long-workspace-folder-name/another-deep-chinese-研究实验记录目录/实验报告_最终版_v2.md",
+        );
+        let kept = short_path_keep_filename(deep, 3, 44);
+        assert!(kept.ends_with("实验报告_最终版_v2.md"), "got: {kept}");
+        assert!(kept.starts_with('…'), "got: {kept}");
+
+        let parent = short_parent_dir(deep, 2, 26);
+        assert!(!parent.is_empty());
+        assert!(parent.starts_with('…'), "got: {parent}");
+        assert!(str_display_width(&parent) <= 26, "got: {parent}");
+        assert_eq!(short_parent_dir(Path::new("standalone.md"), 2, 26), "");
     }
 }

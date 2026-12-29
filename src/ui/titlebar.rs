@@ -26,7 +26,7 @@ pub fn render_titlebar(
     {
         format!("{dirty_dot}未命名.md")
     } else {
-        format!("{dirty_dot}{}", app.document.short_path(3))
+        format!("{dirty_dot}{}", app.document.titlebar_path())
     };
     let zoom_pct = format!("{:.0}%", app.zoom * 100.0);
     let width_label = if app.settings.full_width {

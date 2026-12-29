@@ -68,6 +68,8 @@ pub enum ViewMode {
 #[derive(Clone, Debug)]
 pub enum PendingAction {
     Close,
+    OpenDialog,
+    OpenPath(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -362,10 +364,13 @@ impl MarkItApp {
         app
     }
 
-    pub fn is_blank_reusable(&self) -> bool {
-        !self.document.is_open()
-            && self.document.text.is_empty()
-            && matches!(self.mode, ViewMode::Read)
+    pub fn start_blank_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = ViewMode::Edit;
+        self.split_return = ViewMode::Edit;
+        window.set_window_title("未命名.md — Markit");
+        let focus = self.editor.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        cx.notify();
     }
 
     pub fn open_url_path_global(raw: &str, cx: &mut App) {
@@ -378,7 +383,18 @@ impl MarkItApp {
             let p = PathBuf::from(raw);
             if p.is_file() { p } else { return; }
         };
-        open_markit_window(Some(path), ViewMode::Read, cx);
+        let target = cx
+            .active_window()
+            .and_then(|h| h.downcast::<MarkItApp>())
+            .or_else(|| cx.windows().into_iter().find_map(|h| h.downcast::<MarkItApp>()));
+        if let Some(handle) = target {
+            let _ = handle.update(cx, |app, window, cx| {
+                app.request_open_path(path, window, cx);
+            });
+            cx.activate(true);
+        } else {
+            open_markit_window(Some(path), ViewMode::Read, cx);
+        }
     }
 
     pub fn load_file(&mut self, path: &Path, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -718,47 +734,49 @@ impl MarkItApp {
         }
     }
 
-    pub fn request_new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_blank_reusable() {
-            self.mode = ViewMode::Edit;
-            self.split_return = ViewMode::Edit;
-            window.set_window_title("未命名.md — Markit");
-            let focus = self.editor.read(cx).focus_handle.clone();
-            window.focus(&focus, cx);
-            cx.notify();
-        } else {
-            open_markit_window(None, ViewMode::Edit, cx);
-        }
+    pub fn request_new_document(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        open_markit_window(None, ViewMode::Edit, cx);
     }
 
     pub fn request_open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_blank_reusable() {
-            self.load_file(&path, Some(window), cx);
+        if self.document.dirty() {
+            self.pending_unsaved = Some(PendingAction::OpenPath(path));
+            cx.notify();
         } else {
-            open_markit_window(Some(path), ViewMode::Read, cx);
+            self.load_file(&path, Some(window), cx);
         }
     }
 
     pub fn request_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let reuse_current = self.is_blank_reusable();
+        if self.document.dirty() {
+            self.pending_unsaved = Some(PendingAction::OpenDialog);
+            cx.notify();
+        } else {
+            self.open_file_dialog_in_current_window(window, cx);
+        }
+    }
+
+    fn open_file_dialog_in_current_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let win_handle = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("打开 Markdown 文档".into()),
         });
-        let _ = window;
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(first) = paths.into_iter().next()
             {
-                if reuse_current {
+                let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app, cx| {
-                        app.load_file(&first, None, cx);
+                        app.load_file(&first, Some(window), cx);
                     });
-                } else {
-                    let _ = cx.update(|cx| open_markit_window(Some(first), ViewMode::Read, cx));
-                }
+                });
             }
         })
         .detach();
@@ -942,10 +960,12 @@ impl MarkItApp {
         &mut self,
         pending: PendingAction,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         match pending {
             PendingAction::Close => window.remove_window(),
+            PendingAction::OpenDialog => self.open_file_dialog_in_current_window(window, cx),
+            PendingAction::OpenPath(path) => self.load_file(&path, Some(window), cx),
         }
     }
 
@@ -1109,6 +1129,7 @@ impl MarkItApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
                         if ev.click_count >= 2 {
                             this.set_content_width(DEFAULT_CONTENT_WIDTH, false, cx);
                         } else {
@@ -1165,15 +1186,23 @@ impl MarkItApp {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.selection.dragging
-                    && let Some(pt) = this.hit_registry.borrow().hit_test(ev.position)
-                    && this.selection.focus != Some(pt)
-                {
-                    this.selection.focus = Some(pt);
-                    cx.notify();
+                if this.selection.dragging {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.selection.dragging = false;
+                        return;
+                    }
+                    if let Some(pt) = this.hit_registry.borrow().hit_test(ev.position)
+                        && this.selection.focus != Some(pt)
+                    {
+                        this.selection.focus = Some(pt);
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
+                this.selection.dragging = false;
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
                 this.selection.dragging = false;
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1224,7 +1253,7 @@ impl MarkItApp {
                                         .text_color(self.theme.text)
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.request_new_document(window, cx);
+                                            this.start_blank_edit(window, cx);
                                         }))
                                         .child("新建文档"),
                                 )
@@ -1255,8 +1284,9 @@ impl MarkItApp {
                             .h_full()
                             .pt(px(20.0))
                             .pr(px(8.0))
-                            .child(
-                                list(self.reader_list.clone(), move |ix, _window, cx| {
+                            .child(reader::HitRegistryReset {
+                                registry: self.hit_registry.clone(),
+                                child: list(self.reader_list.clone(), move |ix, _window, cx| {
                                     let on_ev = on_event.clone();
                                     view.update(cx, |this, _| {
                                         let Some(section) = this.sections.get(ix) else {
@@ -1280,8 +1310,9 @@ impl MarkItApp {
                                         )
                                     })
                                 })
-                                .size_full(),
-                            ),
+                                .size_full()
+                                .into_any_element(),
+                            }),
                     )
                     .child(edge_handle("col-resize-right", 1.0))
             });
@@ -1348,6 +1379,7 @@ impl MarkItApp {
             self.reader_scrollbar_drag.active = false;
             self.reader_list.scrollbar_drag_ended();
         }
+        self.selection.dragging = false;
         if self.resizing_split || self.resizing_width.is_some() {
             let _ = self.settings.save();
             self.reader_list.remeasure();
@@ -1562,7 +1594,7 @@ impl Render for MarkItApp {
             root = root.child(modals::render_find_bar(self, cx));
         }
         if self.file_menu_open {
-            root = root.child(modals::render_file_menu(self, cx));
+            root = root.child(modals::render_file_menu(self, window, cx));
         }
         if self.width_menu_open {
             root = root.child(modals::render_width_menu(self, cx));
@@ -1703,18 +1735,38 @@ mod tests {
     }
 
     #[gpui::test]
-    fn merged_new_reuses_blank_window_and_spawns_new_window_when_occupied(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            MarkItApp::new_with_mode(None, ViewMode::Read, window, cx)
+    fn open_uses_current_window_with_dirty_guard_and_new_spawns_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file1 = dir.path().join("first.md");
+        let file2 = dir.path().join("second.md");
+        fs::write(&file1, "# First\n").unwrap();
+        fs::write(&file2, "# Second\n").unwrap();
+
+        let (view, cx) = cx.add_window_view({
+            let file1 = file1.clone();
+            move |window, cx| MarkItApp::new_with_mode(Some(&file1), ViewMode::Read, window, cx)
         });
         view.update_in(cx, |app, window, cx| {
-            assert!(app.is_blank_reusable());
-            app.request_new_document(window, cx);
-            assert_eq!(app.mode, ViewMode::Edit);
-            assert!(!app.document.is_open());
-            assert!(!app.is_blank_reusable());
+            assert_eq!(app.document.name(), "first.md");
+            // Clean open loads into the SAME window
+            app.request_open_path(file2.clone(), window, cx);
+            assert_eq!(app.document.name(), "second.md");
+            assert!(app.pending_unsaved.is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(cx.windows().len(), 1);
+        });
 
-            // Calling request_new_document on an already-editing window opens a second window!
+        view.update_in(cx, |app, window, cx| {
+            // Dirty open asks for confirmation instead of overwriting or spawning a window
+            app.document.text.push_str("\n未保存更改");
+            assert!(app.document.dirty());
+            app.request_open_path(file1.clone(), window, cx);
+            assert!(matches!(app.pending_unsaved, Some(PendingAction::OpenPath(_))));
+            assert_eq!(app.document.name(), "second.md");
+
+            // Clicking 新建 spawns a new window in Edit mode
             app.request_new_document(window, cx);
         });
         cx.run_until_parked();

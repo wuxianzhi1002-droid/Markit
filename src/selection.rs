@@ -361,15 +361,29 @@ struct HitEntry {
 #[derive(Default)]
 pub struct HitRegistry {
     entries: Vec<HitEntry>,
+    viewport_bounds: Option<Bounds<Pixels>>,
 }
 
 impl HitRegistry {
+    pub fn begin_frame(&mut self, viewport: Bounds<Pixels>) {
+        self.entries.clear();
+        self.viewport_bounds = Some(viewport);
+    }
+
+    fn in_viewport(&self, bounds: Bounds<Pixels>) -> bool {
+        match self.viewport_bounds {
+            None => true,
+            Some(vp) => bounds.bottom() >= vp.top() && bounds.top() <= vp.bottom(),
+        }
+    }
+
     pub fn clear_section(&mut self, section_ix: usize) {
         self.entries.retain(|e| e.section_ix != section_ix);
     }
 
     pub fn clear_all(&mut self) {
         self.entries.clear();
+        self.viewport_bounds = None;
     }
 
     pub fn register_text(
@@ -379,6 +393,12 @@ impl HitRegistry {
         layout: TextLayout,
         text_len: usize,
     ) {
+        if let Ok(bounds) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| layout.bounds()))
+            && !self.in_viewport(bounds)
+        {
+            return;
+        }
         self.entries.push(HitEntry {
             section_ix,
             segment_ix,
@@ -395,6 +415,9 @@ impl HitRegistry {
         byte_offset_base: usize,
         text_len: usize,
     ) {
+        if !self.in_viewport(bounds) {
+            return;
+        }
         self.entries.push(HitEntry {
             section_ix,
             segment_ix,
@@ -413,6 +436,9 @@ impl HitRegistry {
         segment_ix: usize,
         bounds: Bounds<Pixels>,
     ) {
+        if !self.in_viewport(bounds) {
+            return;
+        }
         self.entries.push(HitEntry {
             section_ix,
             segment_ix,
@@ -421,8 +447,7 @@ impl HitRegistry {
     }
 
     pub fn hit_test(&self, point: Point<Pixels>) -> Option<DocPoint> {
-        let mut best: Option<(DocPoint, f32)> = None;
-
+        // Pass 1: exact hit inside any visible target bounds.
         for entry in &self.entries {
             let section_ix = entry.section_ix;
             let segment_ix = entry.segment_ix;
@@ -444,27 +469,6 @@ impl HitRegistry {
                             byte_offset,
                         });
                     }
-                    let (dy, dx) = rect_dist(bounds, point);
-                    let dist = dy * 100.0 + dx;
-                    let candidate = if point.y < bounds.top()
-                        || (dy == 0.0 && point.x < bounds.left())
-                    {
-                        0
-                    } else {
-                        match layout.index_for_position(point) {
-                            Ok(ix) | Err(ix) => ix.min(*text_len),
-                        }
-                    };
-                    if best.is_none_or(|(_, best_d)| dist < best_d) {
-                        best = Some((
-                            DocPoint {
-                                section_ix,
-                                segment_ix,
-                                byte_offset: candidate,
-                            },
-                            dist,
-                        ));
-                    }
                 }
                 HitTarget::ShapedSlice {
                     bounds,
@@ -480,26 +484,6 @@ impl HitRegistry {
                             byte_offset: (byte_offset_base + local).min(*text_len),
                         });
                     }
-                    let (dy, dx) = rect_dist(*bounds, point);
-                    let dist = dy * 100.0 + dx;
-                    let local = if point.x < bounds.left() {
-                        0
-                    } else if point.x > bounds.right() {
-                        line.text.len()
-                    } else {
-                        line.closest_index_for_x(point.x - bounds.left())
-                    };
-                    let candidate = (byte_offset_base + local).min(*text_len);
-                    if best.is_none_or(|(_, best_d)| dist < best_d) {
-                        best = Some((
-                            DocPoint {
-                                section_ix,
-                                segment_ix,
-                                byte_offset: candidate,
-                            },
-                            dist,
-                        ));
-                    }
                 }
                 HitTarget::Formula { bounds } => {
                     if bounds.contains(&point) {
@@ -510,23 +494,85 @@ impl HitRegistry {
                             byte_offset,
                         });
                     }
-                    let (dy, dx) = rect_dist(*bounds, point);
-                    let dist = dy * 100.0 + dx;
-                    let byte_offset = usize::from(point.x >= bounds.center().x);
-                    if best.is_none_or(|(_, best_d)| dist < best_d) {
-                        best = Some((
-                            DocPoint {
-                                section_ix,
-                                segment_ix,
-                                byte_offset,
-                            },
-                            dist,
-                        ));
-                    }
                 }
             }
         }
+
+        // Pass 2: nearest visible entry in blank space using lexicographic (dy, dx).
+        let mut best: Option<(DocPoint, (f32, f32))> = None;
+        for entry in &self.entries {
+            let section_ix = entry.section_ix;
+            let segment_ix = entry.segment_ix;
+            let (bounds, candidate) = match &entry.target {
+                HitTarget::Text { layout, text_len } => {
+                    let bounds = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        layout.bounds()
+                    })) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+                    let byte_offset = if point.y < bounds.top() {
+                        0
+                    } else if point.y > bounds.bottom() {
+                        *text_len
+                    } else {
+                        let clamped = gpui::point(
+                            point.x.clamp(bounds.left(), bounds.right()),
+                            point.y,
+                        );
+                        match layout.index_for_position(clamped) {
+                            Ok(ix) | Err(ix) => ix.min(*text_len),
+                        }
+                    };
+                    (bounds, byte_offset)
+                }
+                HitTarget::ShapedSlice {
+                    bounds,
+                    line,
+                    byte_offset_base,
+                    text_len,
+                } => {
+                    let local = if point.x < bounds.left() {
+                        0
+                    } else if point.x > bounds.right() {
+                        line.text.len()
+                    } else {
+                        line.closest_index_for_x(point.x - bounds.left())
+                    };
+                    (*bounds, (byte_offset_base + local).min(*text_len))
+                }
+                HitTarget::Formula { bounds } => {
+                    let byte_offset = if point.y < bounds.top() {
+                        0
+                    } else if point.y > bounds.bottom() {
+                        1
+                    } else {
+                        usize::from(point.x >= bounds.center().x)
+                    };
+                    (*bounds, byte_offset)
+                }
+            };
+            let dist = rect_dist(bounds, point);
+            if best.is_none_or(|(_, best_d)| is_closer(dist, best_d)) {
+                best = Some((
+                    DocPoint {
+                        section_ix,
+                        segment_ix,
+                        byte_offset: candidate,
+                    },
+                    dist,
+                ));
+            }
+        }
         best.map(|(p, _)| p)
+    }
+}
+
+fn is_closer(cand: (f32, f32), best: (f32, f32)) -> bool {
+    if (cand.0 - best.0).abs() > 0.5 {
+        cand.0 < best.0
+    } else {
+        cand.1 < best.1
     }
 }
 
@@ -619,5 +665,43 @@ mod tests {
         assert!(copied.contains("$$E = mc^2$$"));
         assert!(copied.contains("$x^2$"));
         assert!(copied.contains("\t值"));
+    }
+
+    #[test]
+    fn begin_frame_clears_stale_entries_and_prefers_same_row_over_lower_wider_section() {
+        use gpui::{point, px, size};
+
+        let mut reg = HitRegistry::default();
+        // Register an old far-end formula sitting at the same coordinates from before scrolling.
+        reg.register_formula(
+            99,
+            0,
+            Bounds::new(point(px(100.0), px(100.0)), size(px(500.0), px(24.0))),
+        );
+        // Starting a new frame wipes stale off-screen entries and records the viewport.
+        reg.begin_frame(Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(900.0))));
+        // Row 1: short heading at x=100..220, y=100..124
+        reg.register_formula(
+            1,
+            0,
+            Bounds::new(point(px(100.0), px(100.0)), size(px(120.0), px(24.0))),
+        );
+        // Row 2: much wider paragraph only 5 px below at x=100..1600, y=129..153
+        reg.register_formula(
+            2,
+            0,
+            Bounds::new(point(px(100.0), px(129.0)), size(px(1500.0), px(24.0))),
+        );
+        // Off-screen section 120 must be ignored by in_viewport check.
+        reg.register_formula(
+            120,
+            0,
+            Bounds::new(point(px(100.0), px(1200.0)), size(px(800.0), px(24.0))),
+        );
+
+        // Far-right blank margin on row 1 (dx=1200, dy=0) must stay on section 1, not jump to section 2 (dy=5, dx=0)!
+        let hit = reg.hit_test(point(px(1420.0), px(112.0))).unwrap();
+        assert_eq!(hit.section_ix, 1);
+        assert_eq!(hit.byte_offset, 1);
     }
 }

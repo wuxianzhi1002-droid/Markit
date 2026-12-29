@@ -384,7 +384,7 @@ impl SourceEditor {
     fn byte_for_point(&self, pos: Point<Pixels>) -> usize {
         let lh = editor_line_height(&self.theme, self.zoom);
         let layouts = self.line_layouts.borrow();
-        let mut closest: Option<(usize, f32)> = None;
+        let mut closest: Option<(usize, usize, f32)> = None;
         for (&line_ix, (wrapped_opt, bounds)) in layouts.iter() {
             let line_range = self.line_bounds_bytes(line_ix);
             let local_pt = point(
@@ -406,11 +406,18 @@ impl SourceEditor {
             } else {
                 f32::from(pos.y - bounds.bottom())
             };
-            if closest.is_none_or(|(_, best)| dy < best) {
-                closest = Some((self.clamp_boundary(line_range.start + byte_in_line), dy));
+            if closest.is_none_or(|(best_line, _, best)| {
+                (dy - best).abs() > 0.01 && dy < best
+                    || (dy - best).abs() <= 0.01 && line_ix < best_line
+            }) {
+                closest = Some((
+                    line_ix,
+                    self.clamp_boundary(line_range.start + byte_in_line),
+                    dy,
+                ));
             }
         }
-        closest.map(|(b, _)| b).unwrap_or(self.cursor_offset())
+        closest.map(|(_, b, _)| b).unwrap_or(self.cursor_offset())
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -652,6 +659,10 @@ impl SourceEditor {
             return;
         }
         if self.is_selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.is_selecting = false;
+                return;
+            }
             let pos = self.byte_for_point(event.position);
             self.select_to(pos, cx);
         }
@@ -1167,6 +1178,61 @@ fn apply_underline_range(
     out
 }
 
+struct EditorLayoutReset {
+    layouts: Rc<RefCell<HashMap<usize, (Option<WrappedLine>, Bounds<Pixels>)>>>,
+    child: gpui::AnyElement,
+}
+
+impl Element for EditorLayoutReset {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let child_id = self.child.request_layout(window, cx);
+        (child_id, child_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut LayoutId,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.layouts.borrow_mut().clear();
+        self.child.paint(window, cx);
+    }
+}
+
 impl Render for SourceEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor_entity = cx.entity();
@@ -1236,8 +1302,9 @@ impl Render for SourceEditor {
             .child(InputHostElement {
                 editor: editor_entity.clone(),
             })
-            .child(
-                list(self.list_state.clone(), move |line_ix, _window, cx| {
+            .child(EditorLayoutReset {
+                layouts: self.line_layouts.clone(),
+                child: list(self.list_state.clone(), move |line_ix, _window, cx| {
                     editor_entity.update(cx, |ed, _cx| {
                         let line_range = ed.line_bounds_bytes(line_ix);
                         let raw = &ed.text[line_range.clone()];
@@ -1333,8 +1400,9 @@ impl Render for SourceEditor {
                             .into_any_element()
                     })
                 })
-                .size_full(),
-            );
+                .size_full()
+                .into_any_element(),
+            });
 
         if let Some(bar) = scrollbar {
             root = root.child(bar);

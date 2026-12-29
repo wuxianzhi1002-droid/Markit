@@ -41,6 +41,181 @@ struct InlineStyle {
     color: Option<Hsla>,
 }
 
+pub struct HitRegistryReset {
+    pub registry: Rc<RefCell<HitRegistry>>,
+    pub child: AnyElement,
+}
+
+impl Element for HitRegistryReset {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let child_id = self.child.request_layout(window, cx);
+        (child_id, child_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.registry.borrow_mut().begin_frame(bounds);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut LayoutId,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+struct SectionHitScope {
+    section_ix: usize,
+    registry: Rc<RefCell<HitRegistry>>,
+    child: AnyElement,
+}
+
+impl Element for SectionHitScope {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let child_id = self.child.request_layout(window, cx);
+        (child_id, child_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.registry.borrow_mut().clear_section(self.section_ix);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut LayoutId,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+struct TextHitRecorder {
+    section_ix: usize,
+    seg_ix: usize,
+    layout: gpui::TextLayout,
+    text_len: usize,
+    registry: Rc<RefCell<HitRegistry>>,
+    child: AnyElement,
+}
+
+impl Element for TextHitRecorder {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let child_id = self.child.request_layout(window, cx);
+        (child_id, child_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+        self.registry.borrow_mut().register_text(
+            self.section_ix,
+            self.seg_ix,
+            self.layout.clone(),
+            self.text_len,
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut LayoutId,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 struct HitRecorder {
     section_ix: usize,
     seg_ix: usize,
@@ -324,20 +499,24 @@ impl Element for InlineFlowElement {
                             links,
                         } => {
                             let y_off = (line.height - self.base_line_height) * 0.5;
-                            let p_bounds = Bounds::new(
+                            let hit_bounds = Bounds::new(
+                                point(bounds.left() + *x, bounds.top() + line.y),
+                                size(shaped.width().max(px(1.0)), line.height),
+                            );
+                            let link_bounds = Bounds::new(
                                 point(bounds.left() + *x, bounds.top() + line.y + y_off),
                                 size(shaped.width().max(px(1.0)), self.base_line_height),
                             );
                             reg.register_shaped_slice(
                                 self.section_ix,
                                 *seg_ix,
-                                p_bounds,
+                                hit_bounds,
                                 shaped.clone(),
                                 *byte_base,
                                 *text_len,
                             );
                             if !links.is_empty() {
-                                link_slices.push((p_bounds, shaped.clone(), *byte_base, links.clone()));
+                                link_slices.push((link_bounds, shaped.clone(), *byte_base, links.clone()));
                             }
                         }
                         PlacedPiece::Formula {
@@ -349,11 +528,15 @@ impl Element for InlineFlowElement {
                             ..
                         } => {
                             let y_off = (line.height - *fh) * 0.5;
+                            let hit_bounds = Bounds::new(
+                                point(bounds.left() + *x, bounds.top() + line.y),
+                                size(*fw, line.height),
+                            );
                             let f_bounds = Bounds::new(
                                 point(bounds.left() + *x, bounds.top() + line.y + y_off),
                                 size(*fw, *fh),
                             );
-                            reg.register_formula(self.section_ix, *seg_ix, f_bounds);
+                            reg.register_formula(self.section_ix, *seg_ix, hit_bounds);
                             formula_rects.push((f_bounds, tex.clone()));
                         }
                     }
@@ -835,7 +1018,6 @@ pub fn render_section(
     registry: &Rc<RefCell<HitRegistry>>,
     on_event: &ReaderCallback,
 ) -> AnyElement {
-    registry.borrow_mut().clear_section(section_ix);
     let mut ctx = RenderCtx {
         doc_path,
         theme,
@@ -855,7 +1037,12 @@ pub fn render_section(
     } else {
         px(theme.paragraph_gap * zoom)
     };
-    div().w_full().pb(gap).child(elem).into_any_element()
+    SectionHitScope {
+        section_ix,
+        registry: registry.clone(),
+        child: div().w_full().pb(gap).child(elem).into_any_element(),
+    }
+    .into_any_element()
 }
 
 fn render_block(ctx: &mut RenderCtx<'_>, node: &Node, text_color: Option<Hsla>) -> AnyElement {
@@ -1057,20 +1244,21 @@ fn render_block(ctx: &mut RenderCtx<'_>, node: &Node, text_color: Option<Hsla>) 
                     ctx.theme.selection_bg,
                 );
                 let styled = StyledText::new(SharedString::from(code.clone())).with_runs(runs);
-                ctx.registry.borrow_mut().register_text(
-                    ctx.section_ix,
+                let layout = styled.layout().clone();
+                block = block.child(TextHitRecorder {
+                    section_ix: ctx.section_ix,
                     seg_ix,
-                    styled.layout().clone(),
-                    code.len(),
-                );
-                block = block.child(
-                    div()
+                    layout,
+                    text_len: code.len(),
+                    registry: ctx.registry.clone(),
+                    child: div()
                         .w_full()
                         .text_size(px(code_size))
                         .line_height(px(code_lh))
                         .font_family(ctx.theme.mono_font.clone())
-                        .child(styled),
-                );
+                        .child(styled)
+                        .into_any_element(),
+                });
             }
             block.into_any_element()
         }
