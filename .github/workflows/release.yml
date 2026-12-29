@@ -124,8 +124,66 @@ jobs:
           name: markit-macos
           path: target/Markit-*-macos-universal.dmg
 
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version
+        id: meta
+        run: |
+          VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep 30
+          done
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            dpkg-dev \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config \
+            python3-pil
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Inspect linked libraries
+        run: ldd target/release/Markit
+
+      - name: Build Linux packages (.deb and .tar.gz)
+        run: bash installer/build-linux.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: markit-linux
+          path: |
+            target/Markit-*-linux-x86_64.deb
+            target/Markit-*-linux-x86_64.tar.gz
+
   publish-release:
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -153,16 +211,17 @@ jobs:
           - **Windows x64 安装包**：\`Markit-${VER}-win-x64-setup.exe\`（支持可选桌面快捷方式与 \`.md\` 文件关联）
           - **Windows x64 便携版**：\`Markit-${VER}-win-x64-portable.zip\`（解压运行 \`Markit.exe\`）
           - **macOS 通用安装包（Apple Silicon + Intel）**：\`Markit-${VER}-macos-universal.dmg\`（拖入 Applications 即可；首次打开若提示未签名，请在「隐私与安全性」中允许打开或右键打开）
+          - **Linux x86_64 安装包（Debian/Ubuntu）**：\`Markit-${VER}-linux-x86_64.deb\`（\`sudo apt install ./Markit-${VER}-linux-x86_64.deb\`，含桌面图标与 \`.md\` 关联）
+          - **Linux x86_64 便携版**：\`Markit-${VER}-linux-x86_64.tar.gz\`（解压运行 \`./Markit\`，或执行 \`./install.sh\` 安装到 \`~/.local\`；支持 Wayland 与 X11，需 glibc 2.35+ 与 Vulkan/EGL 运行时）
 
-          ### 本版改进（v0.8.2）
-          - **打开文件复用当前窗口，仅「新建」开新窗口**：打开新 \`.md\` 文件（菜单、最近打开、拖拽与系统关联打开）默认在当前窗口加载，并带未保存修改确认保护；点击「新建 / 新开窗口」或按 \`Ctrl+N\` / \`⌘N\` 才新开独立编辑窗口。
-          - **目录层级区分更清晰**：H1–H6 按字号（15.0 → 10.8 px）、字重（Bold → Semibold → Medium → Normal）、色调与缩进上限逐级区分，同时保持自适应换行。
-          - **修复全屏与空白处拖选跳转到文末**：\`HitRegistry\` 与编辑器行布局改为按帧清理并限制在视口内，空白区域选区改为 \`(dy, dx)\` 字典序优先匹配同行可见文字，并增加 \`pressed_button\` 与 \`on_mouse_up_out\` 防呆保护。
-          - **最近打开优先保留文件名**：文件菜单的「最近打开」改为双行显示（首行完整文件名、次行缩略父目录），顶栏居中路径也优先保留完整文件名。
+          ### 本版改进（v0.8.3）
+          - **新增 Linux x86_64 发布版本**：基于 \`ubuntu-22.04\`（glibc 2.35）构建并输出 \`.deb\` 与便携 \`.tar.gz\` 包，启用 Wayland 与 X11 双后端（wgpu 渲染）。
+          - **完善 Linux 桌面集成**：设置窗口 \`app_id = "markit"\` 与 X11 内嵌窗口图标，提供 \`.desktop\` 与 hicolor 多尺寸图标（128/256/512）以及 \`postinst\`/\`postrm\` 缓存刷新。
+          - **扩展 Linux PDF 导出浏览器探测**：支持 \`google-chrome\`、\`google-chrome-stable\`、\`microsoft-edge\`、\`chromium\`、\`chromium-browser\` 与 \`brave-browser\`。
 
-          安装包均未做商业代码签名。
+          Windows / macOS 安装包未做商业代码签名。
           EOF
-          mapfile -t ASSETS < <(find dist -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.dmg' \) | sort)
+          mapfile -t ASSETS < <(find dist -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.dmg' -o -name '*.deb' -o -name '*.tar.gz' \) | sort)
           gh release create "$TAG" "${ASSETS[@]}" \
             --title "Markit ${VER}" \
             --notes-file release-notes.md

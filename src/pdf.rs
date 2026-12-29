@@ -83,9 +83,11 @@ pub fn find_browser() -> Option<PathBuf> {
         } else {
             &[
                 "google-chrome",
+                "google-chrome-stable",
                 "microsoft-edge",
                 "chromium",
                 "chromium-browser",
+                "brave-browser",
             ]
         };
         for dir in std::env::split_paths(&path_var) {
@@ -107,7 +109,7 @@ pub fn export_pdf(
     theme: &ResolvedTheme,
 ) -> Result<PathBuf, String> {
     let browser = find_browser().ok_or_else(|| {
-        "未检测到 Microsoft Edge 或 Google Chrome，无法导出 PDF。请先安装其中一个浏览器。"
+        "未检测到 Microsoft Edge、Google Chrome、Chromium 或 Brave，无法导出 PDF。请先安装其中一个浏览器。"
             .to_owned()
     })?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);

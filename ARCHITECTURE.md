@@ -1,14 +1,14 @@
-# Markit 软件架构文档（v0.8.2 · GPUI 0.3.0）
+# Markit 软件架构文档（v0.8.3 · GPUI 0.3.0）
 
 > 独立仓库：`https://github.com/wuxianzhi1002-droid/Markit`（默认分支：`main`）
 >
-> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构迭代：打开文件默认复用当前窗口（仅「新建 / 新开窗口」开新窗口），目录 H1–H6 逐级区分字号/字重/色调，修复全屏与空白处拖选跳至文末的问题，并将最近打开与顶栏路径改为优先保留完整文件名。
+> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构，在 Windows / macOS 基础上新增 **Linux `x86_64`（Wayland + X11 / wgpu）** 桌面集成、`.deb` 与便携 `.tar.gz` 打包脚本以及 CI 自动发布。
 
 ---
 
 ## 1. 项目概述与核心指标
 
-**Markit** 是一款以**阅读优先**为目标的跨平台原生 Markdown 桌面阅读与编辑器，基于纯 Rust + **GPUI 0.3.0** 构建（Windows D3D11 + DirectWrite，macOS Metal + CoreText），**不捆绑 Electron、Chromium、WebView2 或内置中文字体包**。
+**Markit** 是一款以**阅读优先**为目标的跨平台原生 Markdown 桌面阅读与编辑器，基于纯 Rust + **GPUI 0.3.0** 构建（Windows D3D11 + DirectWrite，macOS Metal + CoreText，Linux `wgpu` + Wayland/X11 + Fontconfig），**不捆绑 Electron、Chromium、WebView2 或内置中文字体包**。
 
 | 指标 | v0.7.0（egui） | v0.8.0（GPUI） | v0.8.1（Markit 独立仓库） |
 | --- | --- | --- | --- |
@@ -103,7 +103,15 @@ flowchart TD
 
 ---
 
-## 4. v0.8.1 → v0.8.2 关键设计改进（保持 GPUI 0.3.0 架构不变）
+## 4. v0.8.3 Linux 桌面发布与打包
+
+1. **`gpui_platform_linux` 双后端支持**：
+   - 使用 Wayland 与 X11 默认双特性与 `gpui_renderer_wgpu`（Vulkan/EGL），`WindowOptions` 统一设置 `app_id = "markit"`，Linux 下内嵌 `assets/markit-icon.png` 作为 X11 窗口图标。
+   - `pdf.rs` 扩展 Linux `PATH` 探测：`google-chrome`、`google-chrome-stable`、`microsoft-edge`、`chromium`、`chromium-browser`、`brave-browser`。
+2. **打包脚本 `installer/build-linux.sh`**：
+   - 在 `ubuntu-22.04`（glibc 2.35）构建并输出 `Markit-<ver>-linux-x86_64.deb`（`dpkg-shlibdeps` 自动计算依赖并补充 `libvulkan1 | libegl1`，安装 `/usr/bin/Markit`、`markit` 软链、`markit.desktop`、128/256/512 hicolor 图标与 `postinst`/`postrm`）以及便携版 `Markit-<ver>-linux-x86_64.tar.gz`（内置用户级 `install.sh`）。
+
+## 5. v0.8.1 → v0.8.2 关键设计改进（保持 GPUI 0.3.0 架构不变）
 
 1. **打开文件复用当前窗口，仅「新建」开新窗口**：
    - `PendingAction` 扩展为 `Close` / `OpenDialog` / `OpenPath(PathBuf)`；打开菜单、最近记录、拖拽和系统关联打开（`on_open_urls`）统一走当前窗口并受未保存确认保护；`Ctrl+N` / `⌘N`（`新建 / 新开窗口`）始终打开新的独立编辑窗口。
@@ -119,7 +127,7 @@ flowchart TD
 
 ---
 
-## 5. 本地构建说明
+## 6. 本地构建说明
 
 ### Windows（GNU 工具链，无 Visual Studio / `fxc.exe` 环境）
 
@@ -138,4 +146,4 @@ cargo build --release --locked
 
 ### CI/CD（`.github/workflows/release.yml`）
 
-- 推送 `v*` 标签自动在 `windows-latest`（MSVC + `fxc.exe` + `rc.exe` + Inno Setup 6）与 `macos-15-intel`（交叉编译 `arm64` + `x86_64` Universal DMG）上并发执行测试并发布 Release。
+- 推送 `v*` 标签自动在 `windows-latest`（MSVC + `fxc.exe` + `rc.exe` + Inno Setup 6）、`macos-15-intel`（交叉编译 `arm64` + `x86_64` Universal DMG）与 `ubuntu-22.04`（glibc 2.35 + Wayland/X11 + `.deb` / `.tar.gz`）上并发执行测试并发布 Release。

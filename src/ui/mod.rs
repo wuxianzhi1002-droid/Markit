@@ -92,6 +92,14 @@ pub struct StatusBanner {
     pub is_error: bool,
 }
 
+#[cfg(target_os = "linux")]
+fn load_linux_window_icon() -> Option<Arc<image::RgbaImage>> {
+    const ICON_BYTES: &[u8] = include_bytes!("../../assets/markit-icon.png");
+    image::load_from_memory(ICON_BYTES)
+        .ok()
+        .map(|img| Arc::new(img.to_rgba8()))
+}
+
 pub fn open_markit_window(
     initial_path: Option<PathBuf>,
     initial_mode: ViewMode,
@@ -128,6 +136,9 @@ pub fn open_markit_window(
             traffic_light_position: Some(point(px(12.0), px(10.0))),
         }),
         window_decorations: Some(WindowDecorations::Client),
+        app_id: Some("markit".to_owned()),
+        #[cfg(target_os = "linux")]
+        icon: load_linux_window_icon(),
         ..Default::default()
     };
     let opening = cx.open_window(options, move |window, cx| {
