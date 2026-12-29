@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.8.3}"
+VERSION="${1:-0.9.0}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
@@ -23,6 +23,7 @@ rm -rf "$WORK_DIR" "$OUT_DEB" "$OUT_TAR"
 mkdir -p "$ICON_DIR" "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/usr/bin" \
   "$DEB_ROOT/usr/share/applications" \
+  "$DEB_ROOT/usr/share/mime/packages" \
   "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps" \
   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
   "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
@@ -79,6 +80,20 @@ StartupNotify=true
 StartupWMClass=markit
 EOF
 
+cat > "$DEB_ROOT/usr/share/mime/packages/markit.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/markdown">
+    <comment>Markdown Document</comment>
+    <glob pattern="*.md"/>
+    <glob pattern="*.markdown"/>
+    <glob pattern="*.mdown"/>
+    <glob pattern="*.mkd"/>
+    <glob pattern="*.mmd"/>
+  </mime-type>
+</mime-info>
+EOF
+
 echo "==> Computing shared library dependencies via dpkg-shlibdeps"
 SHLIB_DIR="$WORK_DIR/shlib"
 mkdir -p "$SHLIB_DIR/debian"
@@ -121,6 +136,9 @@ EOF
 cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env sh
 set -e
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database /usr/share/mime || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
@@ -134,6 +152,9 @@ chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
 cat > "$DEB_ROOT/DEBIAN/postrm" <<'EOF'
 #!/usr/bin/env sh
 set -e
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database /usr/share/mime || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
@@ -172,6 +193,22 @@ StartupNotify=true
 StartupWMClass=markit
 EOF
 
+cat > "$DEB_ROOT/usr/share/mime/packages/markit.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/markdown">
+    <comment>Markdown Document</comment>
+    <glob pattern="*.md"/>
+    <glob pattern="*.markdown"/>
+    <glob pattern="*.mdown"/>
+    <glob pattern="*.mkd"/>
+    <glob pattern="*.mmd"/>
+  </mime-type>
+</mime-info>
+EOF
+
+cp "$DEB_ROOT/usr/share/mime/packages/markit.xml" "$TAR_STAGE/$PKG_NAME/markit.xml"
+
 cat > "$TAR_STAGE/$PKG_NAME/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -180,14 +217,19 @@ BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 ICON_DIR="$DATA_DIR/icons/hicolor/256x256/apps"
 APP_DIR="$DATA_DIR/applications"
+MIME_DIR="$DATA_DIR/mime"
 
-mkdir -p "$BIN_DIR" "$ICON_DIR" "$APP_DIR"
+mkdir -p "$BIN_DIR" "$ICON_DIR" "$APP_DIR" "$MIME_DIR/packages"
 install -m 0755 "$SRC_DIR/Markit" "$BIN_DIR/Markit"
 ln -sf Markit "$BIN_DIR/markit"
 install -m 0644 "$SRC_DIR/markit.png" "$ICON_DIR/markit.png"
+install -m 0644 "$SRC_DIR/markit.xml" "$MIME_DIR/packages/markit.xml"
 sed "s|^Exec=.*|Exec=\"$BIN_DIR/Markit\" %U|" "$SRC_DIR/markit.desktop" > "$APP_DIR/markit.desktop"
 chmod 0644 "$APP_DIR/markit.desktop"
 
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "$MIME_DIR" || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q "$APP_DIR" || true
 fi

@@ -1,9 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assoc;
 mod document;
 mod editor;
 mod math;
 mod media;
+mod mermaid;
 mod pdf;
 mod reader;
 mod recent;
@@ -25,8 +27,9 @@ use std::{path::PathBuf, rc::Rc};
 #[cfg(target_os = "macos")]
 use ui::AppQuit;
 use ui::{
-    AppCopySelection, AppEscape, AppExportPdf, AppFind, AppNew, AppOpen, AppResetZoom, AppSave,
-    AppSaveAs, AppToggleEdit, AppToggleOutline, AppToggleSplit, AppZoomIn, AppZoomOut, ViewMode,
+    AppCloseTab, AppCopySelection, AppEscape, AppExportPdf, AppFind, AppNew, AppNewTab,
+    AppNextTab, AppOpen, AppPrevTab, AppResetZoom, AppSave, AppSaveAs, AppToggleEdit,
+    AppToggleOutline, AppToggleSplit, AppZoomIn, AppZoomOut, ViewMode,
     modals::{FindBackspace, FindEnter, FindEscape, FindPaste, FindSelectAll},
     open_markit_window,
 };
@@ -80,6 +83,10 @@ fn register_keybindings(cx: &mut App) {
 
     #[cfg(target_os = "macos")]
     bindings.extend([
+        KeyBinding::new("cmd-t", AppNewTab, None),
+        KeyBinding::new("cmd-w", AppCloseTab, None),
+        KeyBinding::new("ctrl-tab", AppNextTab, None),
+        KeyBinding::new("ctrl-shift-tab", AppPrevTab, None),
         KeyBinding::new("cmd-n", AppNew, None),
         KeyBinding::new("cmd-o", AppOpen, None),
         KeyBinding::new("cmd-s", AppSave, None),
@@ -106,6 +113,10 @@ fn register_keybindings(cx: &mut App) {
 
     #[cfg(not(target_os = "macos"))]
     bindings.extend([
+        KeyBinding::new("ctrl-t", AppNewTab, None),
+        KeyBinding::new("ctrl-w", AppCloseTab, None),
+        KeyBinding::new("ctrl-tab", AppNextTab, None),
+        KeyBinding::new("ctrl-shift-tab", AppPrevTab, None),
         KeyBinding::new("ctrl-n", AppNew, None),
         KeyBinding::new("ctrl-o", AppOpen, None),
         KeyBinding::new("ctrl-s", AppSave, None),

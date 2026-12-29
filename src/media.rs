@@ -6,6 +6,7 @@ use gpui::{
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use url::Url;
 
@@ -92,6 +93,11 @@ pub fn copy_picture(picture: &Picture, cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+pub fn copy_svg_bytes(bytes: &[u8], cx: &mut App) {
+    let image = Image::from_bytes(ImageFormat::Svg, bytes.to_vec());
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+}
+
 pub fn probe_image_size(path: &Path) -> Option<(f32, f32)> {
     let ext = path
         .extension()
@@ -105,7 +111,7 @@ pub fn probe_image_size(path: &Path) -> Option<(f32, f32)> {
     (w > 0 && h > 0).then_some((w as f32, h as f32))
 }
 
-fn parse_svg_size(svg: &str) -> Option<(f32, f32)> {
+pub fn parse_svg_size(svg: &str) -> Option<(f32, f32)> {
     let lower = svg.to_ascii_lowercase();
     let tag_start = lower.find("<svg")?;
     let tag_end = tag_start + lower[tag_start..].find('>')?;
@@ -145,8 +151,20 @@ fn parse_svg_len(raw: &str) -> Option<f32> {
     s.parse::<f32>().ok()
 }
 
+#[derive(Clone)]
+pub enum LightboxSource {
+    File(Picture),
+    Svg {
+        image: Arc<Image>,
+        svg_bytes: Arc<[u8]>,
+        mermaid_source: String,
+        #[allow(dead_code)]
+        caption: String,
+    },
+}
+
 pub struct ImageViewer {
-    pub picture: Picture,
+    pub source: LightboxSource,
     pub natural_size: (f32, f32),
     pub zoom: Option<f32>,
     pub pan: Point<Pixels>,
@@ -160,8 +178,32 @@ impl ImageViewer {
     pub fn new(picture: Picture) -> Self {
         let natural_size = probe_image_size(&picture.path).unwrap_or((800.0, 600.0));
         Self {
-            picture,
+            source: LightboxSource::File(picture),
             natural_size,
+            zoom: None,
+            pan: point(px(0.0), px(0.0)),
+            dragging: false,
+            drag_moved: false,
+            drag_start: point(px(0.0), px(0.0)),
+            pan_start: point(px(0.0), px(0.0)),
+        }
+    }
+
+    pub fn new_svg(
+        image: Arc<Image>,
+        svg_bytes: Arc<[u8]>,
+        mermaid_source: String,
+        caption: String,
+        natural_size: (f32, f32),
+    ) -> Self {
+        Self {
+            source: LightboxSource::Svg {
+                image,
+                svg_bytes,
+                mermaid_source,
+                caption,
+            },
+            natural_size: (natural_size.0.max(1.0), natural_size.1.max(1.0)),
             zoom: None,
             pan: point(px(0.0), px(0.0)),
             dragging: false,
@@ -300,7 +342,15 @@ impl ImageViewer {
         let viewport = window.viewport_size();
         let bounds = self.image_bounds(viewport);
         let pct = format!("{:.0}%", self.current_zoom(viewport) * 100.0);
-        let path = self.picture.path.clone();
+        let content = match &self.source {
+            LightboxSource::File(pic) => img(pic.path.clone()).size_full().into_any_element(),
+            LightboxSource::Svg { image, .. } => div()
+                .size_full()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .child(img(image.clone()).size_full())
+                .into_any_element(),
+        };
 
         div()
             .id("markit-lightbox")
@@ -326,7 +376,7 @@ impl ImageViewer {
                     } else {
                         gpui::CursorStyle::OpenHand
                     })
-                    .child(img(path).size_full()),
+                    .child(content),
             )
             .child(
                 div()

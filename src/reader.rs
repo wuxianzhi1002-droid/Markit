@@ -2,6 +2,7 @@ use crate::{
     document::{Node, Section, heading_depth},
     math::MathCache,
     media::Picture,
+    mermaid::{self, MermaidCache},
     selection::{self, DocSelection, HitRegistry},
     theme::ResolvedTheme,
 };
@@ -17,6 +18,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Tag};
 use regex::Regex;
 use std::{
     cell::RefCell,
+    collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     path::Path,
@@ -30,6 +32,20 @@ pub enum ReaderEvent {
     PreviewPicture(Picture),
     PictureContextMenu(Picture, Point<Pixels>),
     FormulaContextMenu(String, Point<Pixels>),
+    ToggleMermaidSource(u64),
+    PreviewMermaid {
+        image: Arc<gpui::Image>,
+        svg_bytes: Arc<[u8]>,
+        source: String,
+        natural_size: (f32, f32),
+    },
+    MermaidContextMenu {
+        image: Arc<gpui::Image>,
+        svg_bytes: Arc<[u8]>,
+        source: String,
+        natural_size: (f32, f32),
+        position: Point<Pixels>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -998,6 +1014,8 @@ pub struct RenderCtx<'a> {
     pub section_ix: usize,
     pub seg_ix: usize,
     pub math: &'a mut MathCache,
+    pub mermaid: &'a mut MermaidCache,
+    pub mermaid_show_source: &'a HashSet<u64>,
     pub search: Option<&'a Regex>,
     pub selection: &'a DocSelection,
     pub registry: &'a Rc<RefCell<HitRegistry>>,
@@ -1013,6 +1031,8 @@ pub fn render_section(
     zoom: f32,
     max_width: f32,
     math: &mut MathCache,
+    mermaid: &mut MermaidCache,
+    mermaid_show_source: &HashSet<u64>,
     search: Option<&Regex>,
     selection: &DocSelection,
     registry: &Rc<RefCell<HitRegistry>>,
@@ -1026,6 +1046,8 @@ pub fn render_section(
         section_ix,
         seg_ix: 0,
         math,
+        mermaid,
+        mermaid_show_source,
         search,
         selection,
         registry,
@@ -1200,6 +1222,12 @@ fn render_block(ctx: &mut RenderCtx<'_>, node: &Node, text_color: Option<Hsla>) 
                 CodeBlockKind::Fenced(l) if !l.is_empty() => Some(l.to_string()),
                 _ => None,
             };
+            if lang
+                .as_deref()
+                .is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid"))
+            {
+                return render_mermaid_block(ctx, &code);
+            }
             let code_size = ctx.theme.code_size * ctx.zoom;
             let code_lh = code_size * 1.5;
             let mut block = div()
@@ -1217,7 +1245,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, node: &Node, text_color: Option<Hsla>) 
                 block = block.child(
                     div()
                         .text_size(px(12.0 * ctx.zoom))
-                        .font_family(ctx.theme.mono_font.clone())
+                        .font(ctx.theme.mono_font_spec(FontWeight::NORMAL, FontStyle::Normal))
                         .text_color(ctx.theme.muted)
                         .child(lang),
                 );
@@ -1225,7 +1253,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, node: &Node, text_color: Option<Hsla>) 
             if !code.is_empty() {
                 let seg_ix = ctx.seg_ix;
                 ctx.seg_ix += 1;
-                let font = gpui::font(ctx.theme.mono_font.clone());
+                let font = ctx.theme.mono_font_spec(FontWeight::NORMAL, FontStyle::Normal);
                 let runs = vec![TextRun {
                     len: code.len(),
                     font,
@@ -1255,7 +1283,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, node: &Node, text_color: Option<Hsla>) 
                         .w_full()
                         .text_size(px(code_size))
                         .line_height(px(code_lh))
-                        .font_family(ctx.theme.mono_font.clone())
+                        .font(ctx.theme.mono_font_spec(FontWeight::NORMAL, FontStyle::Normal))
                         .child(styled)
                         .into_any_element(),
                 });
@@ -1452,7 +1480,7 @@ fn collect_inline_items(
                 for c in children {
                     c.append_text(&mut label);
                 }
-                let font = make_font(&ctx.theme.body_font, style.bold, style.italic);
+                let font = body_font(ctx.theme, style.bold, style.italic);
                 pending.push(
                     &label,
                     font,
@@ -1475,7 +1503,7 @@ fn collect_inline_items(
             }
         }
         Node::Leaf(Event::Text(text)) => {
-            let font = make_font(&ctx.theme.body_font, style.bold, style.italic);
+            let font = body_font(ctx.theme, style.bold, style.italic);
             let color = style.color.unwrap_or(if style.bold {
                 ctx.theme.strong
             } else {
@@ -1484,13 +1512,7 @@ fn collect_inline_items(
             pending.push(text, font, color, None, style.strike, None);
         }
         Node::Leaf(Event::Code(text)) => {
-            let mut font = gpui::font(ctx.theme.mono_font.clone());
-            if style.bold {
-                font.weight = FontWeight::BOLD;
-            }
-            if style.italic {
-                font.style = FontStyle::Italic;
-            }
+            let font = mono_font(ctx.theme, style.bold, style.italic);
             pending.push(
                 text,
                 font,
@@ -1525,7 +1547,7 @@ fn collect_inline_items(
                     selected,
                 });
             } else {
-                let font = gpui::font(ctx.theme.mono_font.clone());
+                let font = mono_font(ctx.theme, false, false);
                 pending.push(
                     &format!("${tex}$"),
                     font,
@@ -1566,22 +1588,22 @@ fn collect_inline_items(
                 let src = caps.get(1).or_else(|| caps.get(2)).unwrap().as_str();
                 blocks.push(render_picture(ctx, src, ""));
             } else {
-                let font = gpui::font(ctx.theme.mono_font.clone());
+                let font = mono_font(ctx.theme, false, false);
                 pending.push(html, font, ctx.theme.muted, None, false, None);
             }
         }
         Node::Leaf(Event::SoftBreak) => {
-            let font = make_font(&ctx.theme.body_font, style.bold, style.italic);
+            let font = body_font(ctx.theme, style.bold, style.italic);
             let color = style.color.unwrap_or(ctx.theme.text);
             pending.push(" ", font, color, None, false, None);
         }
         Node::Leaf(Event::HardBreak) => {
-            let font = make_font(&ctx.theme.body_font, style.bold, style.italic);
+            let font = body_font(ctx.theme, style.bold, style.italic);
             let color = style.color.unwrap_or(ctx.theme.text);
             pending.push("\n", font, color, None, false, None);
         }
         Node::Leaf(Event::TaskListMarker(done)) => {
-            let font = make_font(&ctx.theme.body_font, true, false);
+            let font = body_font(ctx.theme, true, false);
             pending.push(
                 if *done { "[✓]  " } else { "[ ]  " },
                 font,
@@ -1592,7 +1614,7 @@ fn collect_inline_items(
             );
         }
         Node::Leaf(Event::FootnoteReference(label)) => {
-            let font = make_font(&ctx.theme.body_font, false, false);
+            let font = body_font(ctx.theme, false, false);
             pending.push(
                 &format!("[{label}]"),
                 font,
@@ -1652,7 +1674,7 @@ fn render_display_formula(
             .into_any_element()
     } else {
         div()
-            .font_family(ctx.theme.mono_font.clone())
+            .font(mono_font(ctx.theme, false, false))
             .text_size(px(size))
             .text_color(ctx.theme.muted)
             .when(selected, |d| d.bg(sel_bg))
@@ -1667,6 +1689,249 @@ fn render_display_formula(
         child: content,
     }
     .into_any_element()
+}
+
+fn render_mermaid_block(ctx: &mut RenderCtx<'_>, code: &str) -> AnyElement {
+    let code_hash = mermaid::hash_source(code);
+    let show_source = ctx.mermaid_show_source.contains(&code_hash);
+    let rendered = ctx.mermaid.get_or_render(code, ctx.theme);
+    let on_ev_chart = ctx.on_event.clone();
+    let on_ev_src = ctx.on_event.clone();
+    let active_bg = ctx.theme.active_bg;
+    let hover_bg = ctx.theme.hover_bg;
+    let accent = ctx.theme.accent;
+    let muted = ctx.theme.muted;
+
+    let pill = |id: String, label: &'static str, active: bool| {
+        div()
+            .id(ElementId::Name(SharedString::from(id)))
+            .px(px(8.0 * ctx.zoom))
+            .py(px(2.0 * ctx.zoom))
+            .rounded(px(4.0))
+            .text_size(px(11.5 * ctx.zoom))
+            .cursor(CursorStyle::PointingHand)
+            .bg(if active {
+                active_bg
+            } else {
+                gpui::transparent_black()
+            })
+            .text_color(if active { accent } else { muted })
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(label)
+    };
+
+    let showing_diagram = !show_source && rendered.is_ok();
+    let header = div()
+        .w_full()
+        .px(px(12.0 * ctx.zoom))
+        .py(px(6.0 * ctx.zoom))
+        .bg(ctx.theme.code_bg)
+        .border_b_1()
+        .border_color(ctx.theme.line)
+        .flex()
+        .flex_row()
+        .justify_between()
+        .items_center()
+        .child(
+            div()
+                .text_size(px(12.0 * ctx.zoom))
+                .font(mono_font(ctx.theme, false, false))
+                .text_color(ctx.theme.muted)
+                .child("mermaid"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(4.0))
+                .child(
+                    pill(
+                        format!("mmd-chart-{}-{}", ctx.section_ix, code_hash),
+                        "图表",
+                        showing_diagram,
+                    )
+                    .on_click(move |_, window, cx| {
+                        if !showing_diagram {
+                            on_ev_chart(ReaderEvent::ToggleMermaidSource(code_hash), window, cx);
+                        }
+                    }),
+                )
+                .child(
+                    pill(
+                        format!("mmd-src-{}-{}", ctx.section_ix, code_hash),
+                        "源码",
+                        !showing_diagram,
+                    )
+                    .on_click(move |_, window, cx| {
+                        if showing_diagram {
+                            on_ev_src(ReaderEvent::ToggleMermaidSource(code_hash), window, cx);
+                        }
+                    }),
+                ),
+        );
+
+    let body: AnyElement = match rendered {
+        Ok(diagram) if !show_source => {
+            let seg_ix = ctx.seg_ix;
+            if !code.is_empty() {
+                ctx.seg_ix += 1;
+            }
+            let selected = !code.is_empty()
+                && ctx.selection.is_segment_selected(ctx.section_ix, seg_ix);
+            let max_w = (ctx.max_width - 28.0 * ctx.zoom).max(120.0);
+            let max_h = 520.0 * ctx.zoom;
+            let scale = (max_w / diagram.natural_size.0.max(1.0))
+                .min(max_h / diagram.natural_size.1.max(1.0))
+                .min(ctx.zoom);
+            let w = px((diagram.natural_size.0 * scale).max(24.0));
+            let h = px((diagram.natural_size.1 * scale).max(24.0));
+            let img_click = diagram.image.clone();
+            let bytes_click = diagram.svg_bytes.clone();
+            let src_click = code.to_owned();
+            let nat = diagram.natural_size;
+            let ev_click = ctx.on_event.clone();
+            let img_menu = diagram.image.clone();
+            let bytes_menu = diagram.svg_bytes.clone();
+            let src_menu = code.to_owned();
+            let ev_menu = ctx.on_event.clone();
+            let sel_bg = ctx.theme.selection_bg;
+
+            let inner = div()
+                .w_full()
+                .p(px(14.0 * ctx.zoom))
+                .flex()
+                .justify_center()
+                .items_center()
+                .when(selected, |d| d.bg(sel_bg))
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "mmd-img-{}-{}",
+                            ctx.section_ix, code_hash
+                        ))))
+                        .flex_shrink_0()
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            ev_click(
+                                ReaderEvent::PreviewMermaid {
+                                    image: img_click.clone(),
+                                    svg_bytes: bytes_click.clone(),
+                                    source: src_click.clone(),
+                                    natural_size: nat,
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            ev_menu(
+                                ReaderEvent::MermaidContextMenu {
+                                    image: img_menu.clone(),
+                                    svg_bytes: bytes_menu.clone(),
+                                    source: src_menu.clone(),
+                                    natural_size: nat,
+                                    position: ev.position,
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(img(diagram.image).w(w).h(h)),
+                )
+                .into_any_element();
+
+            if !code.is_empty() {
+                HitRecorder {
+                    section_ix: ctx.section_ix,
+                    seg_ix,
+                    registry: ctx.registry.clone(),
+                    child: inner,
+                }
+                .into_any_element()
+            } else {
+                inner
+            }
+        }
+        res => {
+            let err_note = res.err();
+            let code_size = ctx.theme.code_size * ctx.zoom;
+            let code_lh = code_size * 1.5;
+            let mut wrap = div()
+                .w_full()
+                .bg(ctx.theme.code_bg)
+                .px(px(14.0 * ctx.zoom))
+                .py(px(11.0 * ctx.zoom))
+                .flex()
+                .flex_col()
+                .gap(px(6.0 * ctx.zoom));
+            if let Some(err) = err_note {
+                wrap = wrap.child(
+                    div()
+                        .text_size(px(12.0 * ctx.zoom))
+                        .text_color(ctx.theme.danger)
+                        .child(SharedString::from(format!(
+                            "Mermaid 渲染失败，已回退源码：{err}"
+                        ))),
+                );
+            }
+            if !code.is_empty() {
+                let seg_ix = ctx.seg_ix;
+                ctx.seg_ix += 1;
+                let font = mono_font(ctx.theme, false, false);
+                let runs = vec![TextRun {
+                    len: code.len(),
+                    font,
+                    color: ctx.theme.text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let runs = decorate_runs(
+                    code,
+                    runs,
+                    ctx.search,
+                    ctx.theme.search_match_bg,
+                    ctx.selection
+                        .selected_byte_range(ctx.section_ix, seg_ix, code.len()),
+                    ctx.theme.selection_bg,
+                );
+                let styled =
+                    StyledText::new(SharedString::from(code.to_owned())).with_runs(runs);
+                let layout = styled.layout().clone();
+                wrap = wrap.child(TextHitRecorder {
+                    section_ix: ctx.section_ix,
+                    seg_ix,
+                    layout,
+                    text_len: code.len(),
+                    registry: ctx.registry.clone(),
+                    child: div()
+                        .w_full()
+                        .text_size(px(code_size))
+                        .line_height(px(code_lh))
+                        .font(mono_font(ctx.theme, false, false))
+                        .child(styled)
+                        .into_any_element(),
+                });
+            }
+            wrap.into_any_element()
+        }
+    };
+
+    div()
+        .w_full()
+        .bg(ctx.theme.paper_bg)
+        .border_1()
+        .border_color(ctx.theme.line)
+        .rounded_md()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(body)
+        .into_any_element()
 }
 
 fn render_picture(ctx: &mut RenderCtx<'_>, dest: &str, alt: &str) -> AnyElement {
@@ -1877,6 +2142,37 @@ fn widest_formula(node: &Node, math: &mut MathCache, size: f32) -> f32 {
     }
 }
 
+fn body_font(theme: &ResolvedTheme, bold: bool, italic: bool) -> Font {
+    theme.body_font_spec(
+        if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+    )
+}
+
+fn mono_font(theme: &ResolvedTheme, bold: bool, italic: bool) -> Font {
+    theme.mono_font_spec(
+        if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+    )
+}
+
+#[cfg(test)]
 fn make_font(family: &SharedString, bold: bool, italic: bool) -> Font {
     let mut font = gpui::font(family.clone());
     font.weight = if bold {

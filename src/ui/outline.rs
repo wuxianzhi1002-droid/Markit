@@ -73,7 +73,7 @@ pub fn render_outline(app: &MarkItApp, cx: &mut Context<MarkItApp>) -> impl Into
                         .text_color(theme.muted)
                         .child("目录"),
                 )
-                .child(if app.outline.is_empty() {
+                .child(if app.tab().outline.is_empty() {
                     div()
                         .px(px(14.0))
                         .py(px(8.0))
@@ -82,54 +82,70 @@ pub fn render_outline(app: &MarkItApp, cx: &mut Context<MarkItApp>) -> impl Into
                         .child("暂无标题")
                         .into_any_element()
                 } else {
-                    list(app.outline_list.clone(), move |ix, _window, cx| {
-                        let (label, style, sec_ix, byte, text_color, hover_bg) = {
-                            let this = view.read(cx);
-                            let entry = &this.outline[ix];
-                            let style = outline_item_style(entry.depth, this.outline_width);
-                            let text_color = match style.tone {
-                                OutlineTone::Strong => this.theme.strong,
-                                OutlineTone::Text => this.theme.text,
-                                OutlineTone::Muted => this.theme.muted,
-                            };
-                            (
-                                SharedString::from(entry.text.clone()),
-                                style,
-                                entry.section_ix,
-                                entry.source_start,
-                                text_color,
-                                this.theme.hover_bg,
-                            )
-                        };
-                        let click_view = view.clone();
-                        div()
-                            .id(gpui::ElementId::Name(SharedString::from(format!(
-                                "outline-{ix}"
-                            ))))
-                            .w_full()
-                            .pl(px(style.indent))
-                            .pr(px(10.0))
-                            .pt(px(style.pad_top))
-                            .pb(px(style.pad_bottom))
-                            .rounded(px(4.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(style.font_size))
-                            .line_height(px(style.line_height))
-                            .font_weight(style.weight)
-                            .text_color(text_color)
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(move |_, window, cx| {
-                                click_view.update(cx, |this, cx| {
-                                    this.jump_to_heading(sec_ix, byte, window, cx);
-                                });
+                    div()
+                        .id(gpui::ElementId::Name(SharedString::from(format!(
+                            "outline-tab-{}",
+                            app.tab().id
+                        ))))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            list(app.tab().outline_list.clone(), move |ix, _window, cx| {
+                                let Some((label, style, sec_ix, byte, text_color, hover_bg)) = ({
+                                    let this = view.read(cx);
+                                    this.tab().outline.get(ix).map(|entry| {
+                                        let style =
+                                            outline_item_style(entry.depth, this.outline_width);
+                                        let text_color = match style.tone {
+                                            OutlineTone::Strong => this.theme.strong,
+                                            OutlineTone::Text => this.theme.text,
+                                            OutlineTone::Muted => this.theme.muted,
+                                        };
+                                        (
+                                            SharedString::from(entry.text.clone()),
+                                            style,
+                                            entry.section_ix,
+                                            entry.source_start,
+                                            text_color,
+                                            this.theme.hover_bg,
+                                        )
+                                    })
+                                }) else {
+                                    return div().into_any_element();
+                                };
+                                let click_view = view.clone();
+                                div()
+                                    .id(gpui::ElementId::Name(SharedString::from(format!(
+                                        "outline-{ix}"
+                                    ))))
+                                    .w_full()
+                                    .pl(px(style.indent))
+                                    .pr(px(10.0))
+                                    .pt(px(style.pad_top))
+                                    .pb(px(style.pad_bottom))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(style.font_size))
+                                    .line_height(px(style.line_height))
+                                    .font_weight(style.weight)
+                                    .text_color(text_color)
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        click_view.update(cx, |this, cx| {
+                                            this.jump_to_heading(sec_ix, byte, window, cx);
+                                        });
+                                    })
+                                    .child(label)
+                                    .into_any_element()
                             })
-                            .child(label)
-                            .into_any_element()
-                    })
-                    .flex_1()
-                    .w_full()
-                    .px(px(4.0))
-                    .into_any_element()
+                            .flex_1()
+                            .w_full()
+                            .px(px(4.0)),
+                        )
+                        .into_any_element()
                 }),
         )
         .child(

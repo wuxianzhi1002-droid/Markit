@@ -188,7 +188,7 @@ pub fn build_html(
 ) -> String {
     let mut body = String::new();
     for section in sections {
-        write_block(&mut body, doc_path, &section.node, theme.text_rgb);
+        write_block(&mut body, doc_path, &section.node, theme);
         body.push('\n');
     }
 
@@ -217,6 +217,9 @@ pub fn build_html(
     let quote_bg = rgb_hex(theme.quote_bg_rgb);
     let quote_border = rgb_hex(theme.quote_border_rgb);
 
+    let body_font_stack = pdf_body_font_stack(theme);
+    let mono_font_stack = pdf_mono_font_stack(theme);
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -234,7 +237,7 @@ pub fn build_html(
   print-color-adjust: exact;
 }}
 body {{
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-family: {body_font_stack};
   font-size: {body_size:.1}px;
   line-height: {line_height:.2};
   color: {text};
@@ -270,15 +273,15 @@ blockquote {{
 }}
 blockquote > :last-child {{ margin-bottom: 0; }}
 code {{
-  font-family: "SF Mono", Menlo, Consolas, "Cascadia Code", "Courier New", "PingFang SC", "Microsoft YaHei", monospace;
-  font-size: 0.875em;
+  font-family: {mono_font_stack};
+  font-size: 1em;
   background: {code_bg};
   color: {code_text};
   padding: 1px 4px;
   border-radius: 4px;
 }}
 pre {{
-  font-family: "SF Mono", Menlo, Consolas, "Cascadia Code", "Courier New", "PingFang SC", "Microsoft YaHei", monospace;
+  font-family: {mono_font_stack};
   font-size: {code_size:.1}px;
   line-height: 1.5;
   background: {code_bg};
@@ -338,6 +341,16 @@ img {{
   max-width: 100%;
   height: auto;
 }}
+.mermaid-diagram {{
+  text-align: center;
+  margin: 12px 0;
+  break-inside: avoid;
+}}
+.mermaid-diagram svg {{
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+}}
 .task-box {{
   color: {accent};
   font-weight: 600;
@@ -373,23 +386,23 @@ li {{ margin: 4px 0; }}
     )
 }
 
-fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]) {
+fn write_block(out: &mut String, doc_path: &Path, node: &Node, theme: &ResolvedTheme) {
     match node {
         Node::Group(Tag::Heading { level, .. }, children) => {
             let n = heading_number(*level);
             out.push_str(&format!("<h{n}>"));
-            write_inlines(out, doc_path, children, text_rgb);
+            write_inlines(out, doc_path, children, theme.text_rgb);
             out.push_str(&format!("</h{n}>"));
         }
         Node::Group(Tag::Paragraph, children) => {
             out.push_str("<p>");
-            write_inlines(out, doc_path, children, text_rgb);
+            write_inlines(out, doc_path, children, theme.text_rgb);
             out.push_str("</p>");
         }
         Node::Group(Tag::BlockQuote(_), children) => {
             out.push_str("<blockquote>");
             for child in children {
-                write_block(out, doc_path, child, text_rgb);
+                write_block(out, doc_path, child, theme);
             }
             out.push_str("</blockquote>");
         }
@@ -397,13 +410,13 @@ fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]
             if let Some(first) = start {
                 out.push_str(&format!("<ol start=\"{first}\">"));
                 for item in items {
-                    write_list_item(out, doc_path, item, text_rgb);
+                    write_list_item(out, doc_path, item, theme);
                 }
                 out.push_str("</ol>");
             } else {
                 out.push_str("<ul>");
                 for item in items {
-                    write_list_item(out, doc_path, item, text_rgb);
+                    write_list_item(out, doc_path, item, theme);
                 }
                 out.push_str("</ul>");
             }
@@ -411,7 +424,7 @@ fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]
         Node::Group(Tag::Item, children) => {
             out.push_str("<li>");
             for child in children {
-                write_block(out, doc_path, child, text_rgb);
+                write_block(out, doc_path, child, theme);
             }
             out.push_str("</li>");
         }
@@ -420,19 +433,24 @@ fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]
             for child in children {
                 child.append_text(&mut text);
             }
+            let code = text.trim_end_matches('\n');
+            if let CodeBlockKind::Fenced(lang) = kind
+                && lang.trim().eq_ignore_ascii_case("mermaid")
+                && let Ok((svg, _)) = crate::mermaid::render_mermaid_svg(code, theme)
+            {
+                out.push_str(&format!("<div class=\"mermaid-diagram\">{svg}</div>"));
+                return;
+            }
             if let CodeBlockKind::Fenced(lang) = kind
                 && !lang.is_empty()
             {
                 out.push_str(&format!(
                     "<pre><code class=\"language-{}\">{}</code></pre>",
                     escape_html(lang),
-                    escape_html(text.trim_end_matches('\n'))
+                    escape_html(code)
                 ));
             } else {
-                out.push_str(&format!(
-                    "<pre><code>{}</code></pre>",
-                    escape_html(text.trim_end_matches('\n'))
-                ));
+                out.push_str(&format!("<pre><code>{}</code></pre>", escape_html(code)));
             }
         }
         Node::Group(Tag::Table(alignments), rows) => {
@@ -446,7 +464,7 @@ fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]
                             let align = align_attr(alignments.get(idx).copied());
                             out.push_str(&format!("<th{align}>"));
                             if let Node::Group(_, content) = cell {
-                                write_inlines(out, doc_path, content, text_rgb);
+                                write_inlines(out, doc_path, content, theme.text_rgb);
                             }
                             out.push_str("</th>");
                         }
@@ -462,7 +480,7 @@ fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]
                             let align = align_attr(alignments.get(idx).copied());
                             out.push_str(&format!("<td{align}>"));
                             if let Node::Group(_, content) = cell {
-                                write_inlines(out, doc_path, content, text_rgb);
+                                write_inlines(out, doc_path, content, theme.text_rgb);
                             }
                             out.push_str("</td>");
                         }
@@ -482,17 +500,17 @@ fn write_block(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]
                 escape_html(label)
             ));
             for child in children {
-                write_block(out, doc_path, child, text_rgb);
+                write_block(out, doc_path, child, theme);
             }
             out.push_str("</div>");
         }
         Node::Leaf(Event::Rule) => out.push_str("<hr>"),
         Node::Leaf(Event::Html(html)) => write_html_snippet(out, doc_path, html),
-        _ => write_inlines(out, doc_path, std::slice::from_ref(node), text_rgb),
+        _ => write_inlines(out, doc_path, std::slice::from_ref(node), theme.text_rgb),
     }
 }
 
-fn write_list_item(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8; 3]) {
+fn write_list_item(out: &mut String, doc_path: &Path, node: &Node, theme: &ResolvedTheme) {
     if let Node::Group(Tag::Item, children) = node {
         out.push_str("<li>");
         let mut start = 0;
@@ -515,16 +533,16 @@ fn write_list_item(out: &mut String, doc_path: &Path, node: &Node, text_rgb: [u8
                 })
                 .count();
             if end > 0 {
-                write_inlines(out, doc_path, &children[start..start + end], text_rgb);
+                write_inlines(out, doc_path, &children[start..start + end], theme.text_rgb);
                 start += end;
             } else {
-                write_block(out, doc_path, &children[start], text_rgb);
+                write_block(out, doc_path, &children[start], theme);
                 start += 1;
             }
         }
         out.push_str("</li>");
     } else {
-        write_block(out, doc_path, node, text_rgb);
+        write_block(out, doc_path, node, theme);
     }
 }
 
@@ -695,6 +713,52 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+fn quote_css_font(name: &str) -> String {
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+pub fn pdf_body_font_stack(theme: &ResolvedTheme) -> String {
+    let mut parts = Vec::new();
+    if let Some(latin) = &theme.latin_font {
+        parts.push(quote_css_font(latin));
+    }
+    if let Some(cjk) = &theme.cjk_font {
+        parts.push(quote_css_font(cjk));
+    }
+    parts.extend([
+        "-apple-system".to_owned(),
+        "BlinkMacSystemFont".to_owned(),
+        "\"Segoe UI\"".to_owned(),
+        "\"PingFang SC\"".to_owned(),
+        "\"Microsoft YaHei\"".to_owned(),
+        "\"Noto Sans SC\"".to_owned(),
+        "sans-serif".to_owned(),
+    ]);
+    parts.join(", ")
+}
+
+pub fn pdf_mono_font_stack(theme: &ResolvedTheme) -> String {
+    let mut parts = Vec::new();
+    if let Some(mono) = &theme.mono_font_choice {
+        parts.push(quote_css_font(mono));
+    }
+    if let Some(cjk) = &theme.cjk_font {
+        parts.push(quote_css_font(cjk));
+    }
+    parts.extend([
+        "\"SF Mono\"".to_owned(),
+        "Menlo".to_owned(),
+        "Consolas".to_owned(),
+        "\"Cascadia Code\"".to_owned(),
+        "\"Courier New\"".to_owned(),
+        "\"PingFang SC\"".to_owned(),
+        "\"Microsoft YaHei\"".to_owned(),
+        "monospace".to_owned(),
+    ]);
+    parts.join(", ")
+}
+
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -749,7 +813,7 @@ mod tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="blue"/></svg>"#,
         )?;
         let md_path = temp.path().join("笔记.md");
-        let md = "# 中文标题\n\n含 <tag> & $a+b$：\n\n$$E = mc^2$$\n\n![图表](%E7%A4%BA%E4%BE%8B%E5%9B%BE.svg)\n\n| 列1 | 列2 |\n| --- | ---: |\n| 值1 | 2 |\n";
+        let md = "# 中文标题\n\n含 <tag> & $a+b$：\n\n$$E = mc^2$$\n\n![图表](%E7%A4%BA%E4%BE%8B%E5%9B%BE.svg)\n\n| 列1 | 列2 |\n| --- | ---: |\n| 值1 | 2 |\n\n```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n";
         fs::write(&md_path, md)?;
         let sections = document::parse(md);
         let theme = ResolvedTheme::default();
@@ -765,6 +829,8 @@ mod tests {
         assert!(html.contains("<code>&lt;tag&gt;</code> &amp;"));
         assert!(html.contains("class=\"math-inline\""));
         assert!(html.contains("class=\"math-display\""));
+        assert!(html.contains("<div class=\"mermaid-diagram\"><svg"));
+        assert!(html.contains("开始"));
         assert!(html.contains("<svg"));
         assert!(html.contains("data:image/svg+xml;base64,"));
         assert!(html.contains("text-align:right"));
@@ -801,5 +867,26 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"), "missing PDF header");
         assert!(bytes.len() > 4096, "pdf unexpectedly small: {}", bytes.len());
         Ok(())
+    }
+
+    #[test]
+    fn injects_user_font_stacks_in_priority_order() {
+        let theme = crate::theme::ThemeConfig {
+            latin_font: "Inter".to_owned(),
+            cjk_font: "Noto Sans SC".to_owned(),
+            mono_font: "JetBrains Mono".to_owned(),
+            ..Default::default()
+        }
+        .resolve();
+        let body_stack = pdf_body_font_stack(&theme);
+        assert!(
+            body_stack.starts_with("\"Inter\", \"Noto Sans SC\", "),
+            "unexpected body stack: {body_stack}"
+        );
+        let mono_stack = pdf_mono_font_stack(&theme);
+        assert!(
+            mono_stack.starts_with("\"JetBrains Mono\", \"Noto Sans SC\", "),
+            "unexpected mono stack: {mono_stack}"
+        );
     }
 }

@@ -2,10 +2,11 @@ use crate::{syntax::SyntaxCache, theme::ResolvedTheme, ui::scrollbar::{Scrollbar
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, InspectorElementId, LayoutId, ListAlignment, ListOffset, ListScrollEvent,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Render, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, actions, div, fill, list, point, prelude::*, px, relative, size,
+    FontStyle, FontWeight, GlobalElementId, InspectorElementId, LayoutId, ListAlignment,
+    ListOffset, ListScrollEvent, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, list, point,
+    prelude::*, px, relative, size,
 };
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -145,10 +146,22 @@ impl SourceEditor {
         let lh_changed =
             (editor_line_height(&self.theme, self.zoom) - editor_line_height(&theme, zoom)).abs()
                 > px(0.1);
+        let font_changed = self.theme.mono_font != theme.mono_font
+            || self
+                .theme
+                .mono_fallbacks
+                .as_ref()
+                .map(|f| f.fallback_list())
+                != theme.mono_fallbacks.as_ref().map(|f| f.fallback_list())
+            || self.theme.syntax.is_dark != theme.syntax.is_dark
+            || (self.theme.code_size - theme.code_size).abs() > 0.01;
         self.theme = theme;
         self.zoom = zoom;
         self.line_layouts.borrow_mut().clear();
-        if lh_changed {
+        if font_changed {
+            self.syntax_cache.invalidate_from(0);
+        }
+        if lh_changed || font_changed {
             self.list_state.remeasure();
         }
         cx.notify();
@@ -1308,7 +1321,7 @@ impl Render for SourceEditor {
                     editor_entity.update(cx, |ed, _cx| {
                         let line_range = ed.line_bounds_bytes(line_ix);
                         let raw = &ed.text[line_range.clone()];
-                        let font = gpui::font(ed.theme.mono_font.clone());
+                        let font = ed.theme.mono_font_spec(FontWeight::NORMAL, FontStyle::Normal);
                         let runs = if raw.is_empty() {
                             vec![]
                         } else {
@@ -1376,7 +1389,7 @@ impl Render for SourceEditor {
                                     .items_center()
                                     .justify_end()
                                     .text_size(font_size * 0.88)
-                                    .font_family(ed.theme.mono_font.clone())
+                                    .font(ed.theme.mono_font_spec(FontWeight::NORMAL, FontStyle::Normal))
                                     .text_color(gutter_color)
                                     .child(format!("{}", line_ix + 1)),
                             )

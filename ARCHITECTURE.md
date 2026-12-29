@@ -1,8 +1,8 @@
-# Markit 软件架构文档（v0.8.3 · GPUI 0.3.0）
+# Markit 软件架构文档（v0.9.0 · GPUI 0.3.0）
 
 > 独立仓库：`https://github.com/wuxianzhi1002-droid/Markit`（默认分支：`main`）
 >
-> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构，在 Windows / macOS 基础上新增 **Linux `x86_64`（Wayland + X11 / wgpu）** 桌面集成、`.deb` 与便携 `.tar.gz` 打包脚本以及 CI 自动发布。
+> 本版基于 GPUI 0.3.0 原生 GPU 渲染架构，在 v0.8.3 基础上新增**多标签页（`TabState`）**、**纯 Rust Mermaid 渲染（`src/mermaid.rs`）**、**纯图标顶栏（110%）与原生 Tooltip**、**统一视图模式下拉与左右互换**、**悬停式最近打开管理子菜单**、**480 px 窄版外观与设置弹窗（色块卡片 + 本机字体搜索选择 + 实时阅读/源码预览）**、**分平台文件关联（`src/assoc.rs`）**以及 **[docs/CUSTOM_CSS.md](docs/CUSTOM_CSS.md)**。
 
 ---
 
@@ -10,17 +10,18 @@
 
 **Markit** 是一款以**阅读优先**为目标的跨平台原生 Markdown 桌面阅读与编辑器，基于纯 Rust + **GPUI 0.3.0** 构建（Windows D3D11 + DirectWrite，macOS Metal + CoreText，Linux `wgpu` + Wayland/X11 + Fontconfig），**不捆绑 Electron、Chromium、WebView2 或内置中文字体包**。
 
-| 指标 | v0.7.0（egui） | v0.8.0（GPUI） | v0.8.1（Markit 独立仓库） |
-| --- | --- | --- | --- |
-| GUI 渲染框架 | `eframe 0.38.1` + `egui` | `gpui 0.3.0` + 平台原生后端 | `gpui 0.3.0` + 平台原生后端 |
-| 内置中文字体 | **11.8 MiB**（`ReaderHan-*.ttf.z`） | **0 B（已删除）** | **0 B**（DirectWrite / CoreText 原生中文回退） |
-| 运行时 CSS 解析 | `css.rs`（1,307 行） | **已删除** | 结构化 JSON `ThemeConfig`；`custom.css` 仅透传 PDF 导出 |
-| 原生文件对话框 | `dialogs.rs`（577 行 COM / `osascript`） | **已删除** | 统一走 GPUI 异步 `prompt_for_paths` / `prompt_for_new_path` |
-| Arke 集成 | 默认自动调用（1.5s 子进程） | 默认关闭（可选开关） | **已完全移除**（删除 `arke.rs` 与直接 `windows` 依赖） |
-| 窗口模式 | 单窗口 | 单窗口 | **打开复用当前窗口，仅「新建」开新窗口**（带未保存保护） |
-| Release 优化等级 | `opt-level = "s"` | **`opt-level = 3`** | **`opt-level = 3`** |
-| 源码规模 | 15 个 `src/*.rs` + `build.rs` | 17 个 `src/*.rs` + `build.rs` | **17 个 `src/*.rs` + `build.rs`**（删除 `arke.rs`，新增 `ui/scrollbar.rs`） |
-| 自动化测试 | 35 项 | 28 项（0 警告） | **31 项（0 警告）**（含打开复用/未保存保护、目录层级、视口命中测试、文件名优先缩略） |
+| 指标 | v0.7.0（egui） | v0.8.0（GPUI） | v0.8.1（Markit 独立仓库） | v0.9.0（当前） |
+| --- | --- | --- | --- | --- |
+| GUI 渲染框架 | `eframe 0.38.1` + `egui` | `gpui 0.3.0` + 平台原生后端 | `gpui 0.3.0` + 平台原生后端 | `gpui 0.3.0` + 平台原生后端（含 Linux `wgpu`） |
+| 内置中文字体 | **11.8 MiB**（`ReaderHan-*.ttf.z`） | **0 B（已删除）** | **0 B**（DirectWrite / CoreText 原生中文回退） | **0 B**（系统原生字体 + `FontFallbacks` 混排） |
+| 运行时 CSS 解析 | `css.rs`（1,307 行） | **已删除** | 结构化 JSON `ThemeConfig`；`custom.css` 仅透传 PDF 导出 | 结构化 `ThemeConfig`（中文/西文/代码字体与统一字号）；`custom.css` 仅透传 PDF |
+| 原生文件对话框 | `dialogs.rs`（577 行 COM / `osascript`） | **已删除** | 统一走 GPUI 异步 `prompt_for_paths` / `prompt_for_new_path` | 同左 |
+| Arke 集成 | 默认自动调用（1.5s 子进程） | 默认关闭（可选开关） | **已完全移除**（删除 `arke.rs` 与直接 `windows` 依赖） | **已完全移除** |
+| 窗口模式 | 单窗口 | 单窗口 | **打开复用当前窗口，仅「新建」开新窗口**（带未保存保护） | **多标签页（`TabState`）+ `Ctrl+T` 新标签 + `Ctrl+N` 新窗口** |
+| 图表渲染 | 源码显示 | 源码显示 | 源码显示 | **纯 Rust `mermaid-rs-renderer`（SVG + PDF 内联）** |
+| Release 优化等级 | `opt-level = "s"` | **`opt-level = 3`** | **`opt-level = 3`** | **`opt-level = 3`** |
+| 源码规模 | 15 个 `src/*.rs` + `build.rs` | 17 个 `src/*.rs` + `build.rs` | **17 个 `src/*.rs` + `build.rs`**（删除 `arke.rs`，新增 `ui/scrollbar.rs`） | **19 个 `src/*.rs` + `build.rs`**（新增 `mermaid.rs`、`assoc.rs`） |
+| 自动化测试 | 35 项 | 28 项（0 警告） | **31 项（0 警告）**（含打开复用/未保存保护、目录层级、视口命中测试、文件名优先缩略） | **38 项（0 警告）** |
 
 ---
 
@@ -82,7 +83,10 @@ flowchart TD
 
 | 文件 | 大小 | 行数 | 核心职责 |
 | --- | ---: | ---: | --- |
-| `src/main.rs` | 7.0 KB | 157 | 按平台创建 `WindowsPlatform` / `MacPlatform` / Linux 后端；`on_open_urls` 管道多窗口打开文件；绑定 `Ctrl+N`/`⌘N` |
+| `src/mermaid.rs` | 新增 | — | `mermaid-rs-renderer`（`default-features = false`）纯 Rust SVG 渲染与缓存，支持浅/深色主题与 CJK 字体栈 |
+| `src/assoc.rs` | 新增 | — | 分平台文件关联：Windows 免管理员 HKCU `reg.exe` + `RegisteredApplications`、Linux XDG MIME XML + `xdg-mime`、macOS UTI 引导 |
+| `docs/CUSTOM_CSS.md` | 新增 | — | PDF 导出 DOM 与选择器参考、4 套即贴即用打印模板及排查指南 |
+| `src/main.rs` | 7.0 KB | — | 按平台创建后端；`on_open_urls` 管道打开文件；绑定 `Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`/`Ctrl+N` 等快捷键 |
 | `src/ui/mod.rs` | 66.0 KB | 1,673 | `MarkItApp` 控制器、`open_markit_window` 多窗口入口、左预览右编辑分屏、防抖后台解析、防回声同步、点击复制路径、新建/保存路由 |
 | `src/ui/modals.rs` | 47.0 KB | 1,177 | `FindInput`（支持 IME）、`文件` 菜单（合并「新建 / 新开窗口」）、宽度菜单、无 Arke 主题与设置弹窗、未保存弹窗、右键菜单 |
 | `src/ui/titlebar.rs` | 9.7 KB | 222 | 34 px 单栏自绘顶栏：点击居中路径复制完整地址；4 枚 `12×12` 手绘单色 SVG 窗口按钮（统一 `34×26 px`） |
@@ -103,7 +107,20 @@ flowchart TD
 
 ---
 
-## 4. v0.8.3 Linux 桌面发布与打包
+## 4. v0.9.0 外观设置与字体引擎细节
+
+1. **结构化字体回退（`src/theme.rs`、`src/settings.rs`）**：
+   - `ThemeConfig` 新增 `cjk_font` 与 `latin_font`（均使用 `#[serde(default)]` 向后兼容旧 `settings.json`，旧 `body_font` 自动兼容迁移至 `cjk_font`），保留 `mono_font`；`ResolvedTheme.code_size` 统一取 `cfg.body_size`。
+   - 通过 `ResolvedTheme::body_font_spec` / `mono_font_spec` 与 GPUI `FontFallbacks::from_fonts` 构造西文/中文/代码混排回退链，并由 `SourceEditor`、`reader.rs`、`outline.rs` 与弹窗预览卡片复用。
+2. **480 px 窄版外观与设置弹窗（`src/ui/modals.rs`、`src/ui/mod.rs`）**：
+   - 移除冗余说明文案，采用 4 套可视化主题色块卡片 + 顶部「恢复默认」；下方左右对齐「字体」（基于 `window.text_system().all_font_names()` 缓存与关键字搜索）与「字号」（正文字号 / 行高 / 段距）；内置可切换「阅读 / 源码」的全宽实时预览卡片。
+   - 图标体系（`src/ui/titlebar.rs`、`src/ui/modals.rs`）统一按 110% 比例缩放。
+3. **PDF 导出字体栈同步（`src/pdf.rs`）**：
+   - 将用户选定的 `latin_font`、`cjk_font` 与 `mono_font` 分别前置到 PDF 正文与代码块 `font-family` 栈首位，启用 `custom.css` 时仍保留最高覆盖优先级。
+
+---
+
+## 5. v0.8.3 Linux 桌面发布与打包
 
 1. **`gpui_platform_linux` 双后端支持**：
    - 使用 Wayland 与 X11 默认双特性与 `gpui_renderer_wgpu`（Vulkan/EGL），`WindowOptions` 统一设置 `app_id = "markit"`，Linux 下内嵌 `assets/markit-icon.png` 作为 X11 窗口图标。
@@ -111,7 +128,7 @@ flowchart TD
 2. **打包脚本 `installer/build-linux.sh`**：
    - 在 `ubuntu-22.04`（glibc 2.35）构建并输出 `Markit-<ver>-linux-x86_64.deb`（`dpkg-shlibdeps` 自动计算依赖并补充 `libvulkan1 | libegl1`，安装 `/usr/bin/Markit`、`markit` 软链、`markit.desktop`、128/256/512 hicolor 图标与 `postinst`/`postrm`）以及便携版 `Markit-<ver>-linux-x86_64.tar.gz`（内置用户级 `install.sh`）。
 
-## 5. v0.8.1 → v0.8.2 关键设计改进（保持 GPUI 0.3.0 架构不变）
+## 6. v0.8.1 → v0.8.2 关键设计改进（保持 GPUI 0.3.0 架构不变）
 
 1. **打开文件复用当前窗口，仅「新建」开新窗口**：
    - `PendingAction` 扩展为 `Close` / `OpenDialog` / `OpenPath(PathBuf)`；打开菜单、最近记录、拖拽和系统关联打开（`on_open_urls`）统一走当前窗口并受未保存确认保护；`Ctrl+N` / `⌘N`（`新建 / 新开窗口`）始终打开新的独立编辑窗口。
@@ -127,7 +144,7 @@ flowchart TD
 
 ---
 
-## 6. 本地构建说明
+## 7. 本地构建说明
 
 ### Windows（GNU 工具链，无 Visual Studio / `fxc.exe` 环境）
 

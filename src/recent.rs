@@ -33,10 +33,19 @@ impl RecentFiles {
     }
 
     pub fn record(&mut self, path: &Path) -> io::Result<()> {
-        self.paths.retain(|previous| previous != path);
+        let target_key = path_key(path);
+        self.paths.retain(|previous| path_key(previous) != target_key);
         self.paths.insert(0, path.to_path_buf());
         self.paths.truncate(LIMIT);
+        self.persist()
+    }
 
+    pub fn clear(&mut self) -> io::Result<()> {
+        self.paths.clear();
+        self.persist()
+    }
+
+    fn persist(&self) -> io::Result<()> {
         if let Some(file) = &self.storage {
             if let Some(parent) = file.parent() {
                 fs::create_dir_all(parent)?;
@@ -45,6 +54,20 @@ impl RecentFiles {
             AtomicFile::new(file, AllowOverwrite).write(|output| output.write_all(&bytes))?;
         }
         Ok(())
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let raw = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if cfg!(windows) {
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        stripped.to_owned()
     }
 }
 
@@ -63,11 +86,29 @@ mod tests {
         let reopened = dir.path().join("文档 4.md");
         recent.record(&reopened)?;
 
-        let reloaded = RecentFiles::load(storage);
+        let reloaded = RecentFiles::load(storage.clone());
         assert_eq!(reloaded.paths, recent.paths);
         assert_eq!(reloaded.paths.len(), LIMIT);
         assert_eq!(reloaded.paths.first(), Some(&reopened));
         assert_eq!(reloaded.paths.iter().filter(|p| **p == reopened).count(), 1);
+
+        let mut cleared = reloaded;
+        cleared.clear()?;
+        assert!(cleared.paths.is_empty());
+        let after_clear = RecentFiles::load(storage);
+        assert!(after_clear.paths.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn deduplicates_windows_prefix_and_case_variants() {
+        if cfg!(windows) {
+            assert_eq!(
+                path_key(Path::new(r"\\?\C:\Users\Demo\Note.md")),
+                path_key(Path::new("c:/users/demo/note.md"))
+            );
+        } else {
+            assert_eq!(path_key(Path::new("/tmp/a.md")), path_key(Path::new("/tmp/a.md")));
+        }
     }
 }

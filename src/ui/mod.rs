@@ -4,10 +4,12 @@ pub mod scrollbar;
 pub mod titlebar;
 
 use crate::{
+    assoc,
     document::{self, Document, HeadingEntry, Section},
     editor::{EditorEvent, SourceEditor},
     math::MathCache,
-    media::{ImageViewer, Picture},
+    media::{ImageViewer, LightboxSource, Picture},
+    mermaid::MermaidCache,
     pdf,
     reader::{self, ReaderEvent},
     recent::RecentFiles,
@@ -16,20 +18,22 @@ use crate::{
         DEFAULT_CONTENT_WIDTH, MAX_CONTENT_WIDTH, MAX_SPLIT_RATIO, MIN_CONTENT_WIDTH,
         MIN_SPLIT_RATIO, Settings,
     },
-    theme::ResolvedTheme,
+    theme::{ResolvedTheme, ThemeConfig},
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
-    Focusable, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, SharedString, Size, Subscription, Task, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowOptions, actions, div, list, point, prelude::*, px,
+    Focusable, FontStyle, FontWeight, Image, ListAlignment, ListOffset, ListScrollEvent,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, actions, div, list,
+    point, prelude::*, px,
 };
 use modals::FindInput;
 use regex::{Regex, RegexBuilder};
 use scrollbar::{ScrollbarDrag, render_vertical_scrollbar};
 use std::{
     cell::RefCell,
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -41,6 +45,10 @@ actions!(
     markit,
     [
         AppNew,
+        AppNewTab,
+        AppCloseTab,
+        AppNextTab,
+        AppPrevTab,
         AppOpen,
         AppSave,
         AppSaveAs,
@@ -65,22 +73,42 @@ pub enum ViewMode {
     Split,
 }
 
-#[derive(Clone, Debug)]
-pub enum PendingAction {
-    Close,
-    OpenDialog,
-    OpenPath(PathBuf),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontSlot {
+    Cjk,
+    Latin,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreviewTab {
+    #[default]
+    Read,
+    Source,
 }
 
 #[derive(Clone, Debug)]
+pub enum PendingAction {
+    CloseWindow,
+    CloseTab(u64),
+}
+
+#[derive(Clone)]
 pub enum ContextMenuKind {
     Selection,
     Formula(String),
     Picture(Picture, bool),
+    Mermaid {
+        image: Arc<Image>,
+        svg_bytes: Arc<[u8]>,
+        source: String,
+        natural_size: (f32, f32),
+        allow_preview: bool,
+    },
     Editor,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ContextMenuState {
     pub position: Point<Pixels>,
     pub kind: ContextMenuKind,
@@ -90,6 +118,76 @@ pub struct ContextMenuState {
 pub struct StatusBanner {
     pub message: String,
     pub is_error: bool,
+}
+
+pub struct TabState {
+    pub id: u64,
+    pub document: Document,
+    pub sections: Arc<Vec<Section>>,
+    pub outline: Vec<HeadingEntry>,
+    pub mode: ViewMode,
+    pub split_return: ViewMode,
+    pub reader_list: ListState,
+    pub outline_list: ListState,
+    pub editor: Entity<SourceEditor>,
+    pub selection: DocSelection,
+    pub hit_registry: Rc<RefCell<HitRegistry>>,
+    pub visible_byte: usize,
+    pub suppress_preview_sync: u8,
+    pub suppress_edit_sync: u8,
+    pub parse_gen: u64,
+    pub _parse_task: Option<Task<()>>,
+    pub search_query: String,
+    pub search_regex: Option<Regex>,
+    pub search_matches: Vec<usize>,
+    pub search_index: usize,
+    pub mermaid_show_source: HashSet<u64>,
+    _editor_sub: Subscription,
+}
+
+impl TabState {
+    pub fn is_blank_reusable(&self) -> bool {
+        !self.document.is_open() && self.document.text.is_empty() && !self.document.dirty()
+    }
+
+    pub fn tab_title(&self) -> String {
+        if self.document.is_open() {
+            self.document.name()
+        } else {
+            "未命名.md".to_owned()
+        }
+    }
+
+    fn recompute_search(&mut self) {
+        let q = self.search_query.trim();
+        if q.is_empty() {
+            self.search_regex = None;
+            self.search_matches.clear();
+            self.search_index = 0;
+            return;
+        }
+        let re = RegexBuilder::new(&regex::escape(q))
+            .case_insensitive(true)
+            .build()
+            .ok();
+        self.search_matches = re
+            .as_ref()
+            .map(|pattern| {
+                self.sections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| pattern.is_match(&s.text))
+                    .map(|(ix, _)| ix)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.search_regex = re;
+        self.search_index = 0;
+    }
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(target_os = "linux")]
@@ -146,7 +244,7 @@ pub fn open_markit_window(
             MarkItApp::new_with_mode(initial_path.as_deref(), initial_mode, window, cx)
         });
         let focus = if matches!(initial_mode, ViewMode::Edit) {
-            view.read(cx).editor.read(cx).focus_handle.clone()
+            view.read(cx).tab().editor.read(cx).focus_handle.clone()
         } else {
             view.read(cx).focus_handle.clone()
         };
@@ -163,11 +261,9 @@ pub fn open_markit_window(
 
 pub struct MarkItApp {
     pub focus_handle: FocusHandle,
-    pub document: Document,
-    pub sections: Arc<Vec<Section>>,
-    pub outline: Vec<HeadingEntry>,
-    pub mode: ViewMode,
-    pub split_return: ViewMode,
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
+    next_tab_id: u64,
     pub outline_open: bool,
     pub outline_width: f32,
     pub resizing_outline: bool,
@@ -177,36 +273,30 @@ pub struct MarkItApp {
     pub resize_start_x: Pixels,
     pub resize_start_width: f32,
     pub resize_start_ratio: f32,
-    pub reader_list: ListState,
-    pub outline_list: ListState,
-    pub editor: Entity<SourceEditor>,
     pub find_input: Entity<FindInput>,
+    pub font_search_input: Entity<FindInput>,
+    pub installed_fonts: Option<Arc<Vec<String>>>,
+    pub open_font_picker: Option<FontSlot>,
+    pub font_picker_query: String,
+    pub font_picker_list: ListState,
+    pub theme_preview_tab: ThemePreviewTab,
     pub math: Rc<RefCell<MathCache>>,
-    pub selection: DocSelection,
-    pub hit_registry: Rc<RefCell<HitRegistry>>,
+    pub mermaid: Rc<RefCell<MermaidCache>>,
     pub viewer: Option<ImageViewer>,
     pub settings: Settings,
     pub recent: RecentFiles,
     pub theme: ResolvedTheme,
     pub zoom: f32,
     pub file_menu_open: bool,
+    pub recent_submenu_open: bool,
     pub width_menu_open: bool,
+    pub mode_menu_open: bool,
     pub theme_modal_open: bool,
     pub find_open: bool,
-    pub search_query: String,
-    pub search_regex: Option<Regex>,
-    pub search_matches: Vec<usize>,
-    pub search_index: usize,
     pub pending_unsaved: Option<PendingAction>,
     pub context_menu: Option<ContextMenuState>,
     pub status: Option<StatusBanner>,
-    visible_byte: usize,
-    suppress_preview_sync: u8,
-    suppress_edit_sync: u8,
-    parse_gen: u64,
-    _parse_task: Option<Task<()>>,
     _status_task: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
     last_reader_column_width: f32,
     last_viewport_width: f32,
 }
@@ -218,6 +308,101 @@ impl Focusable for MarkItApp {
 }
 
 impl MarkItApp {
+    pub fn tab(&self) -> &TabState {
+        &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut TabState {
+        let ix = self.active_tab.min(self.tabs.len() - 1);
+        &mut self.tabs[ix]
+    }
+
+    fn tab_index_by_id(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn build_tab(&mut self, initial_mode: ViewMode, cx: &mut Context<Self>) -> TabState {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let reader_list = ListState::new(0, ListAlignment::Top, px(300.0));
+        let outline_list = ListState::new(0, ListAlignment::Top, px(120.0));
+        let theme = self.theme.clone();
+        let zoom = self.zoom;
+        let editor = cx.new(|cx| SourceEditor::new(theme, zoom, cx));
+        let weak_self = cx.weak_entity();
+
+        let sub_editor = cx.subscribe(&editor, move |this, _, ev: &EditorEvent, cx| match ev {
+            EditorEvent::Changed => this.on_editor_changed(id, cx),
+            EditorEvent::ContextMenu(pos) => {
+                this.context_menu = Some(ContextMenuState {
+                    position: *pos,
+                    kind: ContextMenuKind::Editor,
+                });
+                cx.notify();
+            }
+        });
+
+        let weak_reader = weak_self.clone();
+        reader_list.set_scroll_handler(move |ev: &ListScrollEvent, window, cx| {
+            let visible = ev.visible_range.clone();
+            let count = ev.count;
+            let weak = weak_reader.clone();
+            window.defer(cx, move |_, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.on_reader_scrolled(id, visible.start, visible.end >= count, cx);
+                    });
+                }
+            });
+        });
+
+        let weak_ed_scroll = weak_self;
+        editor
+            .read(cx)
+            .set_scroll_handler(move |ev: &ListScrollEvent, window, cx| {
+                let visible = ev.visible_range.clone();
+                let count = ev.count;
+                let weak = weak_ed_scroll.clone();
+                window.defer(cx, move |_, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.on_editor_scrolled(id, visible.start, visible.end >= count, cx);
+                        });
+                    }
+                });
+            });
+
+        TabState {
+            id,
+            document: Document::empty(),
+            sections: Arc::new(Vec::new()),
+            outline: Vec::new(),
+            mode: initial_mode,
+            split_return: if matches!(initial_mode, ViewMode::Edit) {
+                ViewMode::Edit
+            } else {
+                ViewMode::Read
+            },
+            reader_list,
+            outline_list,
+            editor,
+            selection: DocSelection::default(),
+            hit_registry: Rc::new(RefCell::new(HitRegistry::default())),
+            visible_byte: 0,
+            suppress_preview_sync: 0,
+            suppress_edit_sync: 0,
+            parse_gen: 0,
+            _parse_task: None,
+            search_query: String::new(),
+            search_regex: None,
+            search_matches: Vec::new(),
+            search_index: 0,
+            mermaid_show_source: HashSet::new(),
+            _editor_sub: sub_editor,
+        }
+    }
+
     pub fn new_with_mode(
         initial_path: Option<&Path>,
         initial_mode: ViewMode,
@@ -228,21 +413,27 @@ impl MarkItApp {
         let theme = settings.theme.resolve();
         let recent = RecentFiles::for_user();
         let zoom = 1.0_f32;
-        let reader_list = ListState::new(0, ListAlignment::Top, px(300.0));
-        let outline_list = ListState::new(0, ListAlignment::Top, px(120.0));
-        let editor = cx.new(|cx| SourceEditor::new(theme.clone(), zoom, cx));
         let find_input = cx.new(FindInput::new);
+        let font_search_input = cx.new(|cx| FindInput::new_with("font-search", "搜索字体…", true, cx));
+        let font_picker_list = ListState::new(0, ListAlignment::Top, px(28.0));
         let weak_self = cx.weak_entity();
 
-        let sub_editor = cx.subscribe(&editor, |this, _, ev: &EditorEvent, cx| match ev {
-            EditorEvent::Changed => this.on_editor_changed(cx),
-            EditorEvent::ContextMenu(pos) => {
-                this.context_menu = Some(ContextMenuState {
-                    position: *pos,
-                    kind: ContextMenuKind::Editor,
-                });
-                cx.notify();
-            }
+        let weak_font_change = weak_self.clone();
+        let weak_font_esc = weak_self.clone();
+        font_search_input.update(cx, |input, _| {
+            input.set_callbacks(
+                move |query, _w, cx| {
+                    if let Some(view) = weak_font_change.upgrade() {
+                        view.update(cx, |this, cx| this.update_font_picker_query(query, cx));
+                    }
+                },
+                |_w, _cx| {},
+                move |_w, cx| {
+                    if let Some(view) = weak_font_esc.upgrade() {
+                        view.update(cx, |this, cx| this.close_font_picker(cx));
+                    }
+                },
+            );
         });
 
         let weak_find_change = weak_self.clone();
@@ -268,40 +459,13 @@ impl MarkItApp {
             );
         });
 
-        let weak_reader = weak_self.clone();
-        reader_list.set_scroll_handler(move |ev: &ListScrollEvent, window, cx| {
-            let visible = ev.visible_range.clone();
-            let count = ev.count;
-            let weak = weak_reader.clone();
-            window.defer(cx, move |_, cx| {
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
-                        this.on_reader_scrolled(visible.start, visible.end >= count, cx);
-                    });
-                }
-            });
-        });
-
-        let weak_ed_scroll = weak_self.clone();
-        editor.read(cx).set_scroll_handler(move |ev: &ListScrollEvent, window, cx| {
-            let visible = ev.visible_range.clone();
-            let count = ev.count;
-            let weak = weak_ed_scroll.clone();
-            window.defer(cx, move |_, cx| {
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
-                        this.on_editor_scrolled(visible.start, visible.end >= count, cx);
-                    });
-                }
-            });
-        });
-
-        let weak_close = weak_self.clone();
+        let weak_close = weak_self;
         window.on_window_should_close(cx, move |_window, cx| {
             if let Some(view) = weak_close.upgrade() {
                 view.update(cx, |this, cx| {
-                    if this.document.dirty() {
-                        this.pending_unsaved = Some(PendingAction::Close);
+                    if let Some(dirty_ix) = this.tabs.iter().position(|t| t.document.dirty()) {
+                        this.active_tab = dirty_ix;
+                        this.pending_unsaved = Some(PendingAction::CloseWindow);
                         cx.notify();
                         false
                     } else {
@@ -315,15 +479,9 @@ impl MarkItApp {
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
-            document: Document::empty(),
-            sections: Arc::new(Vec::new()),
-            outline: Vec::new(),
-            mode: initial_mode,
-            split_return: if matches!(initial_mode, ViewMode::Edit) {
-                ViewMode::Edit
-            } else {
-                ViewMode::Read
-            },
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
             outline_open: true,
             outline_width: 220.0,
             resizing_outline: false,
@@ -333,55 +491,155 @@ impl MarkItApp {
             resize_start_x: px(0.0),
             resize_start_width: settings.content_width,
             resize_start_ratio: settings.split_ratio,
-            reader_list,
-            outline_list,
-            editor,
             find_input,
+            font_search_input,
+            installed_fonts: None,
+            open_font_picker: None,
+            font_picker_query: String::new(),
+            font_picker_list,
+            theme_preview_tab: ThemePreviewTab::Read,
             math: Rc::new(RefCell::new(MathCache::default())),
-            selection: DocSelection::default(),
-            hit_registry: Rc::new(RefCell::new(HitRegistry::default())),
+            mermaid: Rc::new(RefCell::new(MermaidCache::default())),
             viewer: None,
             settings,
             recent,
             theme,
             zoom,
             file_menu_open: false,
+            recent_submenu_open: false,
             width_menu_open: false,
+            mode_menu_open: false,
             theme_modal_open: false,
             find_open: false,
-            search_query: String::new(),
-            search_regex: None,
-            search_matches: Vec::new(),
-            search_index: 0,
             pending_unsaved: None,
             context_menu: None,
             status: None,
-            visible_byte: 0,
-            suppress_preview_sync: 0,
-            suppress_edit_sync: 0,
-            parse_gen: 0,
-            _parse_task: None,
             _status_task: None,
-            _subscriptions: vec![sub_editor],
             last_reader_column_width: DEFAULT_CONTENT_WIDTH,
             last_viewport_width: f32::from(window.viewport_size().width),
         };
 
+        let initial_tab = app.build_tab(initial_mode, cx);
+        app.tabs.push(initial_tab);
         if let Some(path) = initial_path {
-            app.load_file(path, Some(window), cx);
+            app.load_file_into_tab(0, path, Some(window), cx);
         } else if matches!(initial_mode, ViewMode::Edit) {
             window.set_window_title("未命名.md — Markit");
         }
         app
     }
 
+    fn sync_window_title(&self, window: &mut Window) {
+        let tab = self.tab();
+        let title = if tab.document.is_open() {
+            format!("{} — Markit", tab.document.name())
+        } else if matches!(tab.mode, ViewMode::Edit | ViewMode::Split) || tab.document.dirty() {
+            "未命名.md — Markit".to_owned()
+        } else {
+            "Markit".to_owned()
+        };
+        window.set_window_title(&title);
+    }
+
+    fn close_menus(&mut self) {
+        self.file_menu_open = false;
+        self.recent_submenu_open = false;
+        self.width_menu_open = false;
+        self.mode_menu_open = false;
+    }
+
+    fn remeasure_all_tabs(&mut self, cx: &mut Context<Self>) {
+        let editors: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                t.reader_list.remeasure();
+                t.outline_list.remeasure();
+                t.editor.clone()
+            })
+            .collect();
+        for ed in editors {
+            ed.update(cx, |ed, cx| ed.remeasure(cx));
+        }
+    }
+
     pub fn start_blank_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mode = ViewMode::Edit;
-        self.split_return = ViewMode::Edit;
-        window.set_window_title("未命名.md — Markit");
-        let focus = self.editor.read(cx).focus_handle.clone();
+        let focus = {
+            let tab = self.tab_mut();
+            tab.mode = ViewMode::Edit;
+            tab.split_return = ViewMode::Edit;
+            tab.editor.read(cx).focus_handle.clone()
+        };
+        self.sync_window_title(window);
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    pub fn new_tab_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus();
+        self.viewer = None;
+        let new_tab = self.build_tab(ViewMode::Edit, cx);
+        let focus = new_tab.editor.read(cx).focus_handle.clone();
+        self.tabs.push(new_tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.sync_find_input_to_active_tab(cx);
+        self.sync_window_title(window);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn activate_tab(
+        &mut self,
+        index: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let target = index.min(self.tabs.len() - 1);
+        self.close_menus();
+        self.context_menu = None;
+        self.viewer = None;
+        self.active_tab = target;
+        self.reader_scrollbar_drag.active = false;
+        self.tab().reader_list.remeasure();
+        self.tab().outline_list.remeasure();
+        let ed = self.tab().editor.clone();
+        let mode = self.tab().mode;
+        ed.update(cx, |ed, cx| ed.remeasure(cx));
+        self.sync_find_input_to_active_tab(cx);
+        if let Some(w) = window {
+            self.sync_window_title(w);
+            if matches!(mode, ViewMode::Edit | ViewMode::Split) {
+                let focus = ed.read(cx).focus_handle.clone();
+                w.focus(&focus, cx);
+            } else {
+                w.focus(&self.focus_handle, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn step_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let len = self.tabs.len() as isize;
+        let next = (self.active_tab as isize + delta).rem_euclid(len) as usize;
+        self.activate_tab(next, Some(window), cx);
+    }
+
+    fn sync_find_input_to_active_tab(&self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        let q = self.tab().search_query.clone();
+        self.find_input.update(cx, |input, cx| {
+            input.text = q;
+            input.selected_range = input.text.len()..input.text.len();
+            cx.notify();
+        });
     }
 
     pub fn open_url_path_global(raw: &str, cx: &mut App) {
@@ -408,47 +666,71 @@ impl MarkItApp {
         }
     }
 
-    pub fn load_file(&mut self, path: &Path, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn load_file_into_tab(
+        &mut self,
+        tab_ix: usize,
+        path: &Path,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match Document::open(path) {
             Ok(doc) => {
                 let text = doc.text.clone();
-                let title = format!("{} — Markit", doc.name());
+                let doc_name = doc.name();
                 let doc_path = doc.path.clone();
-                self.document = doc;
                 let sections = Arc::new(document::parse(&text));
                 let outline = document::outline(&sections);
-                self.sections = sections;
-                self.outline = outline;
-                self.selection.clear();
-                self.hit_registry.borrow_mut().clear_all();
+                let ed = {
+                    let tab = &mut self.tabs[tab_ix];
+                    tab.document = doc;
+                    tab.sections = sections;
+                    tab.outline = outline;
+                    tab.selection.clear();
+                    tab.hit_registry.borrow_mut().clear_all();
+                    tab.visible_byte = 0;
+                    tab.mode = ViewMode::Read;
+                    tab.split_return = ViewMode::Read;
+                    tab.mermaid_show_source.clear();
+                    tab.reader_list.reset(tab.sections.len());
+                    tab.outline_list.reset(tab.outline.len());
+                    tab.recompute_search();
+                    tab.editor.clone()
+                };
+                ed.update(cx, |ed, cx| ed.set_document(text, cx));
+                self.active_tab = tab_ix;
                 self.viewer = None;
-                self.visible_byte = 0;
-                self.mode = ViewMode::Read;
-                self.reader_list.reset(self.sections.len());
-                self.outline_list.reset(self.outline.len());
-                self.editor.update(cx, |ed, cx| ed.set_document(text, cx));
-                self.recompute_search();
-                let _ = self.recent.record(&doc_path);
-                if let Some(w) = window {
-                    w.set_window_title(&title);
+                if self.settings.recent_enabled {
+                    let _ = self.recent.record(&doc_path);
                 }
-                self.set_status(format!("已打开 {}", self.document.name()), false, cx);
+                if let Some(w) = window {
+                    self.sync_window_title(w);
+                    w.focus(&self.focus_handle, cx);
+                }
+                self.set_status(format!("已打开 {doc_name}"), false, cx);
                 cx.notify();
+                true
             }
             Err(error) => {
                 self.set_status(format!("无法打开文件：{error}"), true, cx);
+                false
             }
         }
     }
 
-    fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).text().to_owned();
-        if text == self.document.text {
+    fn on_editor_changed(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(ix) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let text = self.tabs[ix].editor.read(cx).text().to_owned();
+        if text == self.tabs[ix].document.text {
             return;
         }
-        self.document.text = text.clone();
-        self.parse_gen += 1;
-        let generation = self.parse_gen;
+        let generation = {
+            let tab = &mut self.tabs[ix];
+            tab.document.text = text.clone();
+            tab.parse_gen += 1;
+            tab.parse_gen
+        };
         let debounce = if text.len() >= 16_384 {
             Duration::from_millis(80)
         } else {
@@ -465,66 +747,96 @@ impl MarkItApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.parse_gen != generation {
+                let Some(ix) = app.tab_index_by_id(tab_id) else {
+                    return;
+                };
+                let tab = &mut app.tabs[ix];
+                if tab.parse_gen != generation {
                     return;
                 }
-                let anchor = app.reader_list.logical_scroll_top();
-                app.sections = Arc::new(parsed.0);
-                app.outline = parsed.1;
-                app.reader_list.reset(app.sections.len());
-                app.reader_list.scroll_to(anchor);
-                app.outline_list.reset(app.outline.len());
-                app.recompute_search();
+                let anchor = tab.reader_list.logical_scroll_top();
+                tab.sections = Arc::new(parsed.0);
+                tab.outline = parsed.1;
+                tab.reader_list.reset(tab.sections.len());
+                tab.reader_list.scroll_to(anchor);
+                tab.outline_list.reset(tab.outline.len());
+                tab.recompute_search();
                 cx.notify();
             });
         });
-        self._parse_task = Some(task);
+        self.tabs[ix]._parse_task = Some(task);
         cx.notify();
     }
 
-    fn on_reader_scrolled(&mut self, start_ix: usize, at_end: bool, cx: &mut Context<Self>) {
-        if self.suppress_preview_sync > 0 {
-            self.suppress_preview_sync -= 1;
+    fn on_reader_scrolled(
+        &mut self,
+        tab_id: u64,
+        start_ix: usize,
+        at_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tab_index_by_id(tab_id) else {
             return;
-        }
-        if self.sections.is_empty() {
-            return;
-        }
-        let byte = if start_ix == 0 {
-            0
-        } else if at_end {
-            self.document.text.len()
-        } else {
-            self.sections
-                .get(start_ix)
-                .map(|s| s.source.start)
-                .unwrap_or(self.document.text.len())
         };
-        self.visible_byte = byte;
-        if matches!(self.mode, ViewMode::Split) {
-            self.suppress_edit_sync = 2;
-            self.editor
-                .update(cx, |ed, cx| ed.scroll_to_byte(byte, false, cx));
+        let (byte, split_editor) = {
+            let tab = &mut self.tabs[ix];
+            if tab.suppress_preview_sync > 0 {
+                tab.suppress_preview_sync -= 1;
+                return;
+            }
+            if tab.sections.is_empty() {
+                return;
+            }
+            let byte = if start_ix == 0 {
+                0
+            } else if at_end {
+                tab.document.text.len()
+            } else {
+                tab.sections
+                    .get(start_ix)
+                    .map(|s| s.source.start)
+                    .unwrap_or(tab.document.text.len())
+            };
+            tab.visible_byte = byte;
+            if matches!(tab.mode, ViewMode::Split) {
+                tab.suppress_edit_sync = 2;
+                (byte, Some(tab.editor.clone()))
+            } else {
+                (byte, None)
+            }
+        };
+        if let Some(ed) = split_editor {
+            ed.update(cx, |ed, cx| ed.scroll_to_byte(byte, false, cx));
         }
     }
 
-    fn on_editor_scrolled(&mut self, start_line: usize, at_end: bool, cx: &mut Context<Self>) {
-        if self.suppress_edit_sync > 0 {
-            self.suppress_edit_sync -= 1;
+    fn on_editor_scrolled(
+        &mut self,
+        tab_id: u64,
+        start_line: usize,
+        at_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if self.tabs[ix].suppress_edit_sync > 0 {
+            self.tabs[ix].suppress_edit_sync -= 1;
             return;
         }
         let byte = if start_line == 0 {
             0
         } else if at_end {
-            self.document.text.len()
+            self.tabs[ix].document.text.len()
         } else {
-            self.editor.read(cx).top_visible_byte()
+            self.tabs[ix].editor.read(cx).top_visible_byte()
         };
-        self.visible_byte = byte;
-        if matches!(self.mode, ViewMode::Split) && !self.sections.is_empty() {
-            let sec_ix = document::section_for_byte(&self.sections, byte);
-            self.suppress_preview_sync = 2;
-            self.reader_list.scroll_to(ListOffset {
+        let tab = &mut self.tabs[ix];
+        tab.visible_byte = byte;
+        if matches!(tab.mode, ViewMode::Split) && !tab.sections.is_empty() {
+            let sec_ix = document::section_for_byte(&tab.sections, byte);
+            tab.suppress_preview_sync = 2;
+            tab.reader_list.scroll_to(ListOffset {
                 item_ix: sec_ix,
                 offset_in_item: px(0.0),
             });
@@ -532,107 +844,251 @@ impl MarkItApp {
         }
     }
 
-    pub fn toggle_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
+    pub fn set_view_mode(&mut self, target: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.tab().mode;
+        if current == target {
+            return;
+        }
+        let current_byte = if matches!(current, ViewMode::Edit | ViewMode::Split) {
+            self.tab().editor.read(cx).top_visible_byte()
+        } else {
+            self.tab().visible_byte
+        };
+        self.tab_mut().visible_byte = current_byte;
+        match target {
             ViewMode::Read => {
-                self.mode = ViewMode::Edit;
-                self.suppress_edit_sync = 2;
-                let byte = self.visible_byte;
-                self.editor.update(cx, |ed, cx| {
-                    ed.scroll_to_byte(byte, true, cx);
-                    ed.remeasure(cx);
-                    window.focus(&ed.focus_handle, cx);
-                });
-            }
-            ViewMode::Edit | ViewMode::Split => {
-                let byte = self.editor.read(cx).top_visible_byte();
-                self.visible_byte = byte;
-                self.mode = ViewMode::Read;
-                let sec_ix = document::section_for_byte(&self.sections, byte);
-                self.suppress_preview_sync = 2;
-                self.reader_list.reset(self.sections.len());
-                self.reader_list.scroll_to(ListOffset {
+                let tab = self.tab_mut();
+                tab.mode = ViewMode::Read;
+                tab.split_return = ViewMode::Read;
+                let sec_ix = document::section_for_byte(&tab.sections, current_byte);
+                tab.suppress_preview_sync = 2;
+                tab.reader_list.reset(tab.sections.len());
+                tab.reader_list.scroll_to(ListOffset {
                     item_ix: sec_ix,
                     offset_in_item: px(0.0),
                 });
                 window.focus(&self.focus_handle, cx);
             }
+            ViewMode::Edit => {
+                let ed = {
+                    let tab = self.tab_mut();
+                    tab.mode = ViewMode::Edit;
+                    tab.split_return = ViewMode::Edit;
+                    tab.suppress_edit_sync = 2;
+                    tab.editor.clone()
+                };
+                ed.update(cx, |ed, cx| {
+                    ed.scroll_to_byte(current_byte, true, cx);
+                    ed.remeasure(cx);
+                    window.focus(&ed.focus_handle, cx);
+                });
+            }
+            ViewMode::Split => {
+                let ed = {
+                    let tab = self.tab_mut();
+                    if !matches!(current, ViewMode::Split) {
+                        tab.split_return = current;
+                    }
+                    tab.mode = ViewMode::Split;
+                    let sec_ix = document::section_for_byte(&tab.sections, current_byte);
+                    tab.suppress_edit_sync = 2;
+                    tab.suppress_preview_sync = 2;
+                    tab.reader_list.remeasure();
+                    tab.reader_list.scroll_to(ListOffset {
+                        item_ix: sec_ix,
+                        offset_in_item: px(0.0),
+                    });
+                    tab.editor.clone()
+                };
+                ed.update(cx, |ed, cx| {
+                    ed.scroll_to_byte(current_byte, false, cx);
+                    ed.remeasure(cx);
+                    window.focus(&ed.focus_handle, cx);
+                });
+            }
         }
+        self.sync_window_title(window);
         cx.notify();
     }
 
+    pub fn toggle_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.tab().mode {
+            ViewMode::Read => ViewMode::Edit,
+            ViewMode::Edit | ViewMode::Split => ViewMode::Read,
+        };
+        self.set_view_mode(target, window, cx);
+    }
+
     pub fn toggle_split_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.mode, ViewMode::Split) {
-            let target = self.split_return;
-            self.mode = target;
-            if matches!(target, ViewMode::Read) {
-                let sec_ix = document::section_for_byte(&self.sections, self.visible_byte);
-                self.suppress_preview_sync = 2;
-                self.reader_list.remeasure();
-                self.reader_list.scroll_to(ListOffset {
-                    item_ix: sec_ix,
-                    offset_in_item: px(0.0),
-                });
-                window.focus(&self.focus_handle, cx);
-            } else {
-                let byte = self.visible_byte;
-                self.suppress_edit_sync = 2;
-                self.editor.update(cx, |ed, cx| {
-                    ed.scroll_to_byte(byte, false, cx);
-                    ed.remeasure(cx);
-                    window.focus(&ed.focus_handle, cx);
-                });
-            }
+        let target = if matches!(self.tab().mode, ViewMode::Split) {
+            self.tab().split_return
         } else {
-            self.split_return = self.mode;
-            self.mode = ViewMode::Split;
-            let byte = self.visible_byte;
-            let sec_ix = document::section_for_byte(&self.sections, byte);
-            self.suppress_edit_sync = 2;
-            self.suppress_preview_sync = 2;
-            self.reader_list.remeasure();
-            self.reader_list.scroll_to(ListOffset {
-                item_ix: sec_ix,
-                offset_in_item: px(0.0),
-            });
-            self.editor.update(cx, |ed, cx| {
-                ed.scroll_to_byte(byte, false, cx);
-                ed.remeasure(cx);
-                window.focus(&ed.focus_handle, cx);
-            });
-        }
-        cx.notify();
+            ViewMode::Split
+        };
+        self.set_view_mode(target, window, cx);
+    }
+
+    pub fn toggle_split_swap(&mut self, cx: &mut Context<Self>) {
+        self.settings.split_editor_left = !self.settings.split_editor_left;
+        self.settings.split_ratio =
+            (1.0 - self.settings.split_ratio).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        let _ = self.settings.save();
+        self.remeasure_all_tabs(cx);
+        let msg = if self.settings.split_editor_left {
+            "已切换为左源码 / 右预览"
+        } else {
+            "已切换为左预览 / 右源码"
+        };
+        self.set_status(msg, false, cx);
     }
 
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
         self.outline_open = !self.outline_open;
-        self.reader_list.remeasure();
-        self.editor.update(cx, |ed, cx| ed.remeasure(cx));
+        self.remeasure_all_tabs(cx);
         cx.notify();
     }
 
     pub fn toggle_file_menu(&mut self, cx: &mut Context<Self>) {
-        self.width_menu_open = false;
-        self.file_menu_open = !self.file_menu_open;
+        let next = !self.file_menu_open;
+        self.close_menus();
+        self.file_menu_open = next;
         cx.notify();
     }
 
     pub fn toggle_width_menu(&mut self, cx: &mut Context<Self>) {
-        self.file_menu_open = false;
-        self.width_menu_open = !self.width_menu_open;
+        let next = !self.width_menu_open;
+        self.close_menus();
+        self.width_menu_open = next;
+        cx.notify();
+    }
+
+    pub fn toggle_mode_menu(&mut self, cx: &mut Context<Self>) {
+        let next = !self.mode_menu_open;
+        self.close_menus();
+        self.mode_menu_open = next;
         cx.notify();
     }
 
     pub fn toggle_theme_modal(&mut self, cx: &mut Context<Self>) {
-        self.file_menu_open = false;
-        self.width_menu_open = false;
+        self.close_menus();
         self.theme_modal_open = !self.theme_modal_open;
+        if !self.theme_modal_open {
+            self.open_font_picker = None;
+            self.font_picker_query.clear();
+        }
         cx.notify();
     }
 
+    pub fn ensure_installed_fonts(&mut self, window: &Window) {
+        if self.installed_fonts.is_none() {
+            let names = window.text_system().all_font_names();
+            self.installed_fonts = Some(Arc::new(names));
+        }
+    }
+
+    pub fn open_font_picker_for(
+        &mut self,
+        slot: FontSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_font_picker == Some(slot) {
+            self.close_font_picker(cx);
+            return;
+        }
+        self.ensure_installed_fonts(window);
+        self.open_font_picker = Some(slot);
+        self.font_picker_query.clear();
+        let installed = self.installed_fonts.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+        let row_count = modals::build_font_picker_rows(slot, installed, "").len();
+        self.font_picker_list.reset(row_count);
+        self.font_search_input.update(cx, |input, cx| {
+            input.text.clear();
+            input.selected_range = 0..0;
+            window.focus(&input.focus_handle, cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn close_font_picker(&mut self, cx: &mut Context<Self>) {
+        self.open_font_picker = None;
+        self.font_picker_query.clear();
+        cx.notify();
+    }
+
+    pub fn update_font_picker_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.font_picker_query = query;
+        if let Some(slot) = self.open_font_picker {
+            let installed = self.installed_fonts.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            let row_count =
+                modals::build_font_picker_rows(slot, installed, &self.font_picker_query).len();
+            self.font_picker_list.reset(row_count);
+        }
+        cx.notify();
+    }
+
+    pub fn select_font_for_slot(
+        &mut self,
+        slot: FontSlot,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        match slot {
+            FontSlot::Cjk => {
+                self.settings.theme.cjk_font = family;
+                self.settings.theme.body_font.clear();
+            }
+            FontSlot::Latin => {
+                self.settings.theme.latin_font = family;
+                self.settings.theme.body_font.clear();
+            }
+            FontSlot::Mono => {
+                self.settings.theme.mono_font = family;
+            }
+        }
+        self.open_font_picker = None;
+        self.font_picker_query.clear();
+        self.apply_settings_change(cx);
+    }
+
+    pub fn reset_theme_defaults(&mut self, cx: &mut Context<Self>) {
+        self.settings.theme = ThemeConfig::default();
+        self.open_font_picker = None;
+        self.font_picker_query.clear();
+        self.apply_settings_change(cx);
+        self.set_status("已恢复默认外观设置", false, cx);
+    }
+
+    pub fn clear_recent_files(&mut self, cx: &mut Context<Self>) {
+        match self.recent.clear() {
+            Ok(()) => self.set_status("已清空最近打开记录", false, cx),
+            Err(err) => self.set_status(format!("清空失败：{err}"), true, cx),
+        }
+    }
+
+    pub fn toggle_recent_enabled(&mut self, cx: &mut Context<Self>) {
+        self.settings.recent_enabled = !self.settings.recent_enabled;
+        if !self.settings.recent_enabled {
+            let _ = self.recent.clear();
+        }
+        let _ = self.settings.save();
+        let msg = if self.settings.recent_enabled {
+            "已启用最近打开记录"
+        } else {
+            "已禁用并清空最近打开记录"
+        };
+        self.set_status(msg, false, cx);
+    }
+
+    pub fn register_platform_associations(&mut self, cx: &mut Context<Self>) {
+        let result = assoc::register_file_associations(cx);
+        self.set_status(result.message, result.is_error, cx);
+    }
+
     pub fn copy_document_path(&mut self, cx: &mut Context<Self>) {
-        if self.document.is_open() {
-            let full = self.document.path.display().to_string();
+        if self.tab().document.is_open() {
+            let full = self.tab().document.path.display().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(full));
             self.set_status("已复制完整文件路径", false, cx);
         } else {
@@ -644,7 +1100,9 @@ impl MarkItApp {
         self.settings.content_width = width.clamp(MIN_CONTENT_WIDTH, MAX_CONTENT_WIDTH);
         self.settings.full_width = full;
         let _ = self.settings.save();
-        self.reader_list.remeasure();
+        for tab in &self.tabs {
+            tab.reader_list.remeasure();
+        }
         cx.notify();
     }
 
@@ -654,9 +1112,18 @@ impl MarkItApp {
         let _ = self.settings.save();
         let theme = self.theme.clone();
         let zoom = self.zoom;
-        self.editor
-            .update(cx, |ed, cx| ed.apply_theme_and_zoom(theme, zoom, cx));
-        self.reader_list.remeasure();
+        let editors: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                t.reader_list.remeasure();
+                t.outline_list.remeasure();
+                t.editor.clone()
+            })
+            .collect();
+        for ed in editors {
+            ed.update(cx, |ed, cx| ed.apply_theme_and_zoom(theme.clone(), zoom, cx));
+        }
         cx.notify();
     }
 
@@ -681,18 +1148,36 @@ impl MarkItApp {
         self.zoom = (self.zoom + delta).clamp(0.6, 2.2);
         let theme = self.theme.clone();
         let zoom = self.zoom;
-        self.editor
-            .update(cx, |ed, cx| ed.apply_theme_and_zoom(theme, zoom, cx));
-        self.reader_list.remeasure();
+        let editors: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                t.reader_list.remeasure();
+                t.outline_list.remeasure();
+                t.editor.clone()
+            })
+            .collect();
+        for ed in editors {
+            ed.update(cx, |ed, cx| ed.apply_theme_and_zoom(theme.clone(), zoom, cx));
+        }
         cx.notify();
     }
 
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.zoom = 1.0;
         let theme = self.theme.clone();
-        self.editor
-            .update(cx, |ed, cx| ed.apply_theme_and_zoom(theme, 1.0, cx));
-        self.reader_list.remeasure();
+        let editors: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                t.reader_list.remeasure();
+                t.outline_list.remeasure();
+                t.editor.clone()
+            })
+            .collect();
+        for ed in editors {
+            ed.update(cx, |ed, cx| ed.apply_theme_and_zoom(theme.clone(), 1.0, cx));
+        }
         cx.notify();
     }
 
@@ -703,17 +1188,22 @@ impl MarkItApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.visible_byte = byte;
-        self.suppress_preview_sync = 2;
-        self.suppress_edit_sync = 2;
-        self.reader_list.scroll_to(ListOffset {
-            item_ix: section_ix,
-            offset_in_item: px(0.0),
-        });
-        if matches!(self.mode, ViewMode::Edit | ViewMode::Split) {
-            self.editor.update(cx, |ed, cx| {
+        let mode_ed = {
+            let tab = self.tab_mut();
+            tab.visible_byte = byte;
+            tab.suppress_preview_sync = 2;
+            tab.suppress_edit_sync = 2;
+            tab.reader_list.scroll_to(ListOffset {
+                item_ix: section_ix,
+                offset_in_item: px(0.0),
+            });
+            matches!(tab.mode, ViewMode::Edit | ViewMode::Split)
+                .then_some((tab.mode, tab.editor.clone()))
+        };
+        if let Some((mode, ed)) = mode_ed {
+            ed.update(cx, |ed, cx| {
                 ed.scroll_to_byte(byte, true, cx);
-                if matches!(self.mode, ViewMode::Edit) {
+                if matches!(mode, ViewMode::Edit) {
                     window.focus(&ed.focus_handle, cx);
                 }
             });
@@ -722,12 +1212,14 @@ impl MarkItApp {
     }
 
     pub fn save_document(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.document.is_open() {
+        if !self.tab().document.is_open() {
             return false;
         }
-        match self.document.save() {
+        let result = self.tab_mut().document.save();
+        match result {
             Ok(()) => {
-                self.set_status(format!("已保存 {}", self.document.name()), false, cx);
+                let name = self.tab().document.name();
+                self.set_status(format!("已保存 {name}"), false, cx);
                 true
             }
             Err(err) => {
@@ -738,7 +1230,7 @@ impl MarkItApp {
     }
 
     pub fn save_or_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document.is_open() {
+        if self.tab().document.is_open() {
             self.save_document(cx);
         } else {
             self.request_save_as_dialog(window, cx, None);
@@ -750,42 +1242,48 @@ impl MarkItApp {
     }
 
     pub fn request_open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document.dirty() {
-            self.pending_unsaved = Some(PendingAction::OpenPath(path));
+        let target = canonical_path(&path);
+        if let Some(existing_ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.document.is_open() && canonical_path(&t.document.path) == target)
+        {
+            self.activate_tab(existing_ix, Some(window), cx);
+            self.set_status("已切换到已打开的标签页", false, cx);
+            return;
+        }
+
+        if self.tab().is_blank_reusable() {
+            self.load_file_into_tab(self.active_tab, &path, Some(window), cx);
+            return;
+        }
+
+        let prev_active = self.active_tab;
+        let new_tab = self.build_tab(ViewMode::Read, cx);
+        let new_ix = self.tabs.len();
+        self.tabs.push(new_tab);
+        if !self.load_file_into_tab(new_ix, &path, Some(window), cx) {
+            self.tabs.pop();
+            self.active_tab = prev_active.min(self.tabs.len() - 1);
             cx.notify();
-        } else {
-            self.load_file(&path, Some(window), cx);
         }
     }
 
     pub fn request_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document.dirty() {
-            self.pending_unsaved = Some(PendingAction::OpenDialog);
-            cx.notify();
-        } else {
-            self.open_file_dialog_in_current_window(window, cx);
-        }
-    }
-
-    fn open_file_dialog_in_current_window(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let win_handle = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some("打开 Markdown 文档".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(first) = paths.into_iter().next()
-            {
+            if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app, cx| {
-                        app.load_file(&first, Some(window), cx);
+                        for p in paths {
+                            app.request_open_path(p, window, cx);
+                        }
                     });
                 });
             }
@@ -799,7 +1297,9 @@ impl MarkItApp {
         cx: &mut Context<Self>,
         after: Option<PendingAction>,
     ) {
+        let tab_id = self.tab().id;
         let dir = self
+            .tab()
             .document
             .path
             .parent()
@@ -807,8 +1307,8 @@ impl MarkItApp {
             .map(Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = if self.document.is_open() {
-            self.document.name()
+        let suggested = if self.tab().document.is_open() {
+            self.tab().document.name()
         } else {
             "未命名.md".to_owned()
         };
@@ -820,24 +1320,33 @@ impl MarkItApp {
                     dest.set_extension("md");
                 }
                 let saved_ok = this
-                    .update(cx, |app, cx| match app.document.save_as(&dest) {
-                        Ok(()) => {
-                            let _ = app.recent.record(&app.document.path);
-                            app.set_status(format!("已保存 {}", app.document.name()), false, cx);
-                            true
-                        }
-                        Err(err) => {
-                            app.set_status(format!("保存失败：{err}"), true, cx);
-                            false
+                    .update(cx, |app, cx| {
+                        let Some(ix) = app.tab_index_by_id(tab_id) else {
+                            return false;
+                        };
+                        match app.tabs[ix].document.save_as(&dest) {
+                            Ok(()) => {
+                                let path = app.tabs[ix].document.path.clone();
+                                let name = app.tabs[ix].document.name();
+                                if app.settings.recent_enabled {
+                                    let _ = app.recent.record(&path);
+                                }
+                                app.set_status(format!("已保存 {name}"), false, cx);
+                                true
+                            }
+                            Err(err) => {
+                                app.set_status(format!("保存失败：{err}"), true, cx);
+                                false
+                            }
                         }
                     })
                     .unwrap_or(false);
                 if saved_ok {
                     let _ = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
-                            window.set_window_title(&format!("{} — Markit", app.document.name()));
+                            app.sync_window_title(window);
                             if let Some(pending) = after {
-                                app.complete_pending_action(pending, window, cx);
+                                app.complete_pending_action(pending, true, window, cx);
                             }
                         });
                     });
@@ -848,11 +1357,12 @@ impl MarkItApp {
     }
 
     pub fn request_export_pdf_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.document.is_open() && self.document.text.trim().is_empty() {
+        if !self.tab().document.is_open() && self.tab().document.text.trim().is_empty() {
             self.set_status("没有可导出的内容。", true, cx);
             return;
         }
         let dir = self
+            .tab()
             .document
             .path
             .parent()
@@ -861,6 +1371,7 @@ impl MarkItApp {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let stem = self
+            .tab()
             .document
             .path
             .file_stem()
@@ -876,13 +1387,14 @@ impl MarkItApp {
                 }
                 let job = this.update(cx, |app, cx| {
                     app.set_status("正在导出 PDF…", false, cx);
-                    let doc_path = app.document.path.clone();
-                    let title = if app.document.is_open() {
-                        app.document.name()
+                    let tab = app.tab();
+                    let doc_path = tab.document.path.clone();
+                    let title = if tab.document.is_open() {
+                        tab.document.name()
                     } else {
                         "Markit".to_owned()
                     };
-                    let text = app.document.text.clone();
+                    let text = tab.document.text.clone();
                     let css = app
                         .settings
                         .pdf_custom_css_enabled
@@ -953,14 +1465,71 @@ impl MarkItApp {
         cx.notify();
     }
 
+    pub fn open_mermaid_lightbox(
+        &mut self,
+        image: Arc<Image>,
+        svg_bytes: Arc<[u8]>,
+        source: String,
+        natural_size: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        self.viewer = Some(ImageViewer::new_svg(
+            image,
+            svg_bytes,
+            source,
+            "Mermaid 图表".to_owned(),
+            natural_size,
+        ));
+        cx.notify();
+    }
+
     pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
         self.viewer = None;
         cx.notify();
     }
 
+    fn remove_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            window.remove_window();
+            return;
+        }
+        self.tabs.remove(ix);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if ix < self.active_tab {
+            self.active_tab -= 1;
+        }
+        let target = self.active_tab;
+        self.activate_tab(target, Some(window), cx);
+    }
+
+    pub fn request_close_tab_by_id(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if self.tabs[ix].document.dirty() {
+            self.activate_tab(ix, Some(window), cx);
+            self.pending_unsaved = Some(PendingAction::CloseTab(tab_id));
+            cx.notify();
+        } else {
+            self.remove_tab_at(ix, window, cx);
+        }
+    }
+
+    pub fn request_close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.tab().id;
+        self.request_close_tab_by_id(id, window, cx);
+    }
+
     pub fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document.dirty() {
-            self.pending_unsaved = Some(PendingAction::Close);
+        if let Some(dirty_ix) = self.tabs.iter().position(|t| t.document.dirty()) {
+            self.activate_tab(dirty_ix, Some(window), cx);
+            self.pending_unsaved = Some(PendingAction::CloseWindow);
             cx.notify();
         } else {
             window.remove_window();
@@ -970,18 +1539,42 @@ impl MarkItApp {
     pub fn complete_pending_action(
         &mut self,
         pending: PendingAction,
+        saved: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match pending {
-            PendingAction::Close => window.remove_window(),
-            PendingAction::OpenDialog => self.open_file_dialog_in_current_window(window, cx),
-            PendingAction::OpenPath(path) => self.load_file(&path, Some(window), cx),
+            PendingAction::CloseTab(tab_id) => {
+                if let Some(ix) = self.tab_index_by_id(tab_id) {
+                    self.remove_tab_at(ix, window, cx);
+                }
+            }
+            PendingAction::CloseWindow => {
+                if !saved {
+                    if self.tabs.len() > 1 {
+                        let ix = self.active_tab;
+                        self.tabs.remove(ix);
+                        if self.active_tab >= self.tabs.len() {
+                            self.active_tab = self.tabs.len() - 1;
+                        }
+                    } else {
+                        window.remove_window();
+                        return;
+                    }
+                }
+                if let Some(next_dirty) = self.tabs.iter().position(|t| t.document.dirty()) {
+                    self.activate_tab(next_dirty, Some(window), cx);
+                    self.pending_unsaved = Some(PendingAction::CloseWindow);
+                    cx.notify();
+                } else {
+                    window.remove_window();
+                }
+            }
         }
     }
 
     pub fn copy_reader_selection(&mut self, cx: &mut Context<Self>) {
-        let copied = self.selection.extract_text(&self.sections);
+        let copied = self.tab().selection.extract_text(&self.tab().sections);
         if !copied.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(copied));
             self.set_status("已复制到剪贴板", false, cx);
@@ -990,7 +1583,9 @@ impl MarkItApp {
 
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_open = true;
+        let q = self.tab().search_query.clone();
         self.find_input.update(cx, |input, cx| {
+            input.text = q;
             window.focus(&input.focus_handle, cx);
             input.selected_range = 0..input.text.len();
             cx.notify();
@@ -1000,55 +1595,31 @@ impl MarkItApp {
 
     pub fn close_find(&mut self, cx: &mut Context<Self>) {
         self.find_open = false;
-        self.search_regex = None;
-        self.search_matches.clear();
+        let tab = self.tab_mut();
+        tab.search_regex = None;
+        tab.search_matches.clear();
         cx.notify();
     }
 
     pub fn update_search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.search_query = query;
-        self.recompute_search();
-        if let Some(&sec_ix) = self.search_matches.first() {
-            self.reader_list.scroll_to_reveal_item(sec_ix);
+        let tab = self.tab_mut();
+        tab.search_query = query;
+        tab.recompute_search();
+        if let Some(&sec_ix) = tab.search_matches.first() {
+            tab.reader_list.scroll_to_reveal_item(sec_ix);
         }
         cx.notify();
     }
 
-    fn recompute_search(&mut self) {
-        let q = self.search_query.trim();
-        if q.is_empty() {
-            self.search_regex = None;
-            self.search_matches.clear();
-            self.search_index = 0;
-            return;
-        }
-        let re = RegexBuilder::new(&regex::escape(q))
-            .case_insensitive(true)
-            .build()
-            .ok();
-        self.search_matches = re
-            .as_ref()
-            .map(|pattern| {
-                self.sections
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| pattern.is_match(&s.text))
-                    .map(|(ix, _)| ix)
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.search_regex = re;
-        self.search_index = 0;
-    }
-
     pub fn step_search(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.search_matches.is_empty() {
+        let tab = self.tab_mut();
+        if tab.search_matches.is_empty() {
             return;
         }
-        let len = self.search_matches.len() as isize;
-        self.search_index = (self.search_index as isize + delta).rem_euclid(len) as usize;
-        let sec_ix = self.search_matches[self.search_index];
-        self.reader_list.scroll_to_reveal_item(sec_ix);
+        let len = tab.search_matches.len() as isize;
+        tab.search_index = (tab.search_index as isize + delta).rem_euclid(len) as usize;
+        let sec_ix = tab.search_matches[tab.search_index];
+        tab.reader_list.scroll_to_reveal_item(sec_ix);
         cx.notify();
     }
 
@@ -1096,6 +1667,39 @@ impl MarkItApp {
                 });
                 cx.notify();
             }
+            ReaderEvent::ToggleMermaidSource(hash) => {
+                let tab = self.tab_mut();
+                if !tab.mermaid_show_source.remove(&hash) {
+                    tab.mermaid_show_source.insert(hash);
+                }
+                tab.reader_list.remeasure();
+                cx.notify();
+            }
+            ReaderEvent::PreviewMermaid {
+                image,
+                svg_bytes,
+                source,
+                natural_size,
+            } => self.open_mermaid_lightbox(image, svg_bytes, source, natural_size, cx),
+            ReaderEvent::MermaidContextMenu {
+                image,
+                svg_bytes,
+                source,
+                natural_size,
+                position,
+            } => {
+                self.context_menu = Some(ContextMenuState {
+                    position,
+                    kind: ContextMenuKind::Mermaid {
+                        image,
+                        svg_bytes,
+                        source,
+                        natural_size,
+                        allow_preview: true,
+                    },
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -1106,10 +1710,15 @@ impl MarkItApp {
         } else {
             0.0
         };
-        let avail_w = match self.mode {
-            // Split mode: preview is now on the LEFT with width split_ratio
+        let preview_fraction = if self.settings.split_editor_left {
+            1.0 - self.settings.split_ratio
+        } else {
+            self.settings.split_ratio
+        };
+        let tab_mode = self.tab().mode;
+        let avail_w = match tab_mode {
             ViewMode::Split => {
-                ((f32::from(vp.width) - outline_w) * self.settings.split_ratio - 44.0).max(200.0)
+                ((f32::from(vp.width) - outline_w) * preview_fraction - 44.0).max(200.0)
             }
             _ => (f32::from(vp.width) - outline_w - 56.0).max(200.0),
         };
@@ -1152,13 +1761,16 @@ impl MarkItApp {
                 )
         };
 
-        let is_empty = !self.document.is_open() && self.document.text.trim().is_empty();
+        let is_empty = !self.tab().document.is_open() && self.tab().document.text.trim().is_empty();
+        let tab_id = self.tab().id;
+        let reader_list = self.tab().reader_list.clone();
+        let hit_registry = self.tab().hit_registry.clone();
         let scrollbar = if is_empty {
             None
         } else {
             render_vertical_scrollbar(
                 "reader-scrollbar",
-                &self.reader_list,
+                &reader_list,
                 &self.theme,
                 self.reader_scrollbar_drag.active,
                 move |drag, _w, cx| {
@@ -1183,41 +1795,43 @@ impl MarkItApp {
             .flex_row()
             .justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                this.file_menu_open = false;
-                this.width_menu_open = false;
+                this.close_menus();
                 this.context_menu = None;
                 window.focus(&this.focus_handle, cx);
-                if let Some(pt) = this.hit_registry.borrow().hit_test(ev.position) {
-                    this.selection.anchor = Some(pt);
-                    this.selection.focus = Some(pt);
-                    this.selection.dragging = true;
+                let hit = this.tab().hit_registry.borrow().hit_test(ev.position);
+                let sel = &mut this.tab_mut().selection;
+                if let Some(pt) = hit {
+                    sel.anchor = Some(pt);
+                    sel.focus = Some(pt);
+                    sel.dragging = true;
                 } else {
-                    this.selection.clear();
+                    sel.clear();
                 }
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.selection.dragging {
+                if this.tab().selection.dragging {
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        this.selection.dragging = false;
+                        this.tab_mut().selection.dragging = false;
                         return;
                     }
-                    if let Some(pt) = this.hit_registry.borrow().hit_test(ev.position)
-                        && this.selection.focus != Some(pt)
+                    let hit = this.tab().hit_registry.borrow().hit_test(ev.position);
+                    if let Some(pt) = hit
+                        && this.tab().selection.focus != Some(pt)
                     {
-                        this.selection.focus = Some(pt);
+                        this.tab_mut().selection.focus = Some(pt);
                         cx.notify();
                     }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
-                this.selection.dragging = false;
+                this.tab_mut().selection.dragging = false;
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| {
-                this.selection.dragging = false;
+                this.tab_mut().selection.dragging = false;
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                if !this.selection.is_empty() {
+                if !this.tab().selection.is_empty() {
                     this.context_menu = Some(ContextMenuState {
                         position: ev.position,
                         kind: ContextMenuKind::Selection,
@@ -1243,7 +1857,7 @@ impl MarkItApp {
                             div()
                                 .text_size(px(13.5))
                                 .text_color(self.theme.muted)
-                                .child("拖拽 .md 文件到窗口，或点击「文件 → 打开…」开始阅读"),
+                                .child("拖拽 .md 文件到窗口，或点击左上角文件图标开始阅读"),
                         )
                         .child(
                             div()
@@ -1290,33 +1904,40 @@ impl MarkItApp {
                 d.child(edge_handle("col-resize-left", -1.0))
                     .child(
                         div()
+                            .id(gpui::ElementId::Name(SharedString::from(format!(
+                                "reader-tab-{tab_id}"
+                            ))))
                             .w(px(col_w))
                             .flex_shrink_0()
                             .h_full()
                             .pt(px(20.0))
                             .pr(px(8.0))
                             .child(reader::HitRegistryReset {
-                                registry: self.hit_registry.clone(),
-                                child: list(self.reader_list.clone(), move |ix, _window, cx| {
+                                registry: hit_registry,
+                                child: list(reader_list, move |ix, _window, cx| {
                                     let on_ev = on_event.clone();
                                     view.update(cx, |this, _| {
-                                        let Some(section) = this.sections.get(ix) else {
+                                        let tab = this.tab();
+                                        let Some(section) = tab.sections.get(ix) else {
                                             return div().into_any_element();
                                         };
-                                        let is_last = ix + 1 == this.sections.len();
+                                        let is_last = ix + 1 == tab.sections.len();
                                         let mut math = this.math.borrow_mut();
+                                        let mut mermaid = this.mermaid.borrow_mut();
                                         reader::render_section(
                                             section,
                                             ix,
                                             is_last,
-                                            &this.document.path,
+                                            &tab.document.path,
                                             &this.theme,
                                             this.zoom,
                                             (col_w - 8.0).max(80.0),
                                             &mut math,
-                                            this.search_regex.as_ref(),
-                                            &this.selection,
-                                            &this.hit_registry,
+                                            &mut mermaid,
+                                            &tab.mermaid_show_source,
+                                            tab.search_regex.as_ref(),
+                                            &tab.selection,
+                                            &tab.hit_registry,
                                             &on_ev,
                                         )
                                     })
@@ -1341,10 +1962,8 @@ impl MarkItApp {
         cx: &mut Context<Self>,
     ) {
         if self.reader_scrollbar_drag.active {
-            if self
-                .reader_scrollbar_drag
-                .update_drag(&self.reader_list, ev.position.y)
-            {
+            let list = self.tab().reader_list.clone();
+            if self.reader_scrollbar_drag.update_drag(&list, ev.position.y) {
                 cx.notify();
             }
             return;
@@ -1352,9 +1971,7 @@ impl MarkItApp {
         if self.resizing_outline {
             let dx = f32::from(ev.position.x - self.resize_start_x);
             self.outline_width = (self.resize_start_width + dx).clamp(140.0, 420.0);
-            self.outline_list.remeasure();
-            self.reader_list.remeasure();
-            self.editor.update(cx, |ed, cx| ed.remeasure(cx));
+            self.remeasure_all_tabs(cx);
             cx.notify();
             return;
         }
@@ -1369,8 +1986,7 @@ impl MarkItApp {
             let dx = f32::from(ev.position.x - self.resize_start_x);
             self.settings.split_ratio =
                 (self.resize_start_ratio + dx / body_w).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
-            self.reader_list.remeasure();
-            self.editor.update(cx, |ed, cx| ed.remeasure(cx));
+            self.remeasure_all_tabs(cx);
             cx.notify();
             return;
         }
@@ -1380,7 +1996,9 @@ impl MarkItApp {
                 .clamp(MIN_CONTENT_WIDTH, MAX_CONTENT_WIDTH);
             self.settings.content_width = new_w;
             self.settings.full_width = false;
-            self.reader_list.remeasure();
+            for tab in &self.tabs {
+                tab.reader_list.remeasure();
+            }
             cx.notify();
         }
     }
@@ -1388,13 +2006,12 @@ impl MarkItApp {
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.reader_scrollbar_drag.active {
             self.reader_scrollbar_drag.active = false;
-            self.reader_list.scrollbar_drag_ended();
+            self.tab().reader_list.scrollbar_drag_ended();
         }
-        self.selection.dragging = false;
+        self.tab_mut().selection.dragging = false;
         if self.resizing_split || self.resizing_width.is_some() {
             let _ = self.settings.save();
-            self.reader_list.remeasure();
-            self.editor.update(cx, |ed, cx| ed.remeasure(cx));
+            self.remeasure_all_tabs(cx);
         }
         self.resizing_outline = false;
         self.resizing_split = false;
@@ -1426,11 +2043,11 @@ impl Render for MarkItApp {
         let vp_w = f32::from(window.viewport_size().width);
         if (vp_w - self.last_viewport_width).abs() > 1.0 {
             self.last_viewport_width = vp_w;
-            self.reader_list.remeasure();
-            self.editor.update(cx, |ed, cx| ed.remeasure(cx));
+            self.remeasure_all_tabs(cx);
         }
         let theme = self.theme.clone();
-        let mode = self.mode;
+        let mode = self.tab().mode;
+        let editor_entity = self.tab().editor.clone();
 
         let main_area = match mode {
             ViewMode::Read => self.render_reader_pane(window, cx).into_any_element(),
@@ -1438,12 +2055,43 @@ impl Render for MarkItApp {
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(self.editor.clone())
+                .child(editor_entity)
                 .into_any_element(),
-            // Split mode swapped per user request: LEFT = live preview, RIGHT = soft-wrapped editor
             ViewMode::Split => {
-                let preview_ratio = self.settings.split_ratio;
-                let editor_ratio = 1.0 - preview_ratio;
+                let left_ratio = self.settings.split_ratio;
+                let right_ratio = 1.0 - left_ratio;
+                let divider = div()
+                    .id("split-divider")
+                    .w(px(5.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(theme.panel_border)
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|s| s.bg(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            if ev.click_count >= 2 {
+                                this.settings.split_ratio = 0.5;
+                                let _ = this.settings.save();
+                                this.remeasure_all_tabs(cx);
+                                cx.notify();
+                            } else {
+                                this.resizing_split = true;
+                                this.resize_start_x = ev.position.x;
+                                this.resize_start_ratio = this.settings.split_ratio;
+                            }
+                        }),
+                    );
+                let preview_pane = div().flex_1().min_w_0().h_full().flex().child(
+                    self.render_reader_pane(window, cx),
+                );
+                let editor_pane = div().flex_1().min_w_0().h_full().child(editor_entity);
+                let (left_el, right_el) = if self.settings.split_editor_left {
+                    (editor_pane.into_any_element(), preview_pane.into_any_element())
+                } else {
+                    (preview_pane.into_any_element(), editor_pane.into_any_element())
+                };
                 div()
                     .flex()
                     .flex_row()
@@ -1452,44 +2100,20 @@ impl Render for MarkItApp {
                     .h_full()
                     .child(
                         div()
-                            .w(gpui::relative(preview_ratio))
+                            .w(gpui::relative(left_ratio))
                             .min_w(px(180.0))
                             .h_full()
                             .flex()
-                            .child(self.render_reader_pane(window, cx)),
+                            .child(left_el),
                     )
+                    .child(divider)
                     .child(
                         div()
-                            .id("split-divider")
-                            .w(px(5.0))
-                            .h_full()
-                            .flex_shrink_0()
-                            .bg(theme.panel_border)
-                            .cursor(CursorStyle::ResizeLeftRight)
-                            .hover(|s| s.bg(theme.accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    if ev.click_count >= 2 {
-                                        this.settings.split_ratio = 0.5;
-                                        let _ = this.settings.save();
-                                        this.reader_list.remeasure();
-                                        this.editor.update(cx, |ed, cx| ed.remeasure(cx));
-                                        cx.notify();
-                                    } else {
-                                        this.resizing_split = true;
-                                        this.resize_start_x = ev.position.x;
-                                        this.resize_start_ratio = this.settings.split_ratio;
-                                    }
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(gpui::relative(editor_ratio))
+                            .w(gpui::relative(right_ratio))
                             .min_w(px(180.0))
                             .h_full()
-                            .child(self.editor.clone()),
+                            .flex()
+                            .child(right_el),
                     )
                     .into_any_element()
             }
@@ -1503,12 +2127,12 @@ impl Render for MarkItApp {
             .flex_col()
             .bg(theme.window_bg)
             .text_color(theme.text)
-            .font_family(theme.body_font.clone())
+            .font(theme.body_font_spec(FontWeight::NORMAL, FontStyle::Normal))
             .key_context("MarkIt")
             .track_focus(&self.focus_handle)
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(first) = paths.paths().first().cloned() {
-                    this.request_open_path(first, window, cx);
+                for p in paths.paths() {
+                    this.request_open_path(p.clone(), window, cx);
                 }
             }))
             .on_scroll(cx.listener(Self::on_root_scroll))
@@ -1516,6 +2140,10 @@ impl Render for MarkItApp {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(|this, _: &AppNew, window, cx| this.request_new_document(window, cx)))
+            .on_action(cx.listener(|this, _: &AppNewTab, window, cx| this.new_tab_in_window(window, cx)))
+            .on_action(cx.listener(|this, _: &AppCloseTab, window, cx| this.request_close_active_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &AppNextTab, window, cx| this.step_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &AppPrevTab, window, cx| this.step_tab(-1, window, cx)))
             .on_action(cx.listener(|this, _: &AppOpen, window, cx| this.request_open_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &AppSave, window, cx| this.save_or_save_as(window, cx)))
             .on_action(cx.listener(|this, _: &AppSaveAs, window, cx| this.request_save_as_dialog(window, cx, None)))
@@ -1533,9 +2161,15 @@ impl Render for MarkItApp {
                     cx.notify();
                 } else if this.viewer.is_some() {
                     this.close_lightbox(cx);
-                } else if this.file_menu_open || this.width_menu_open || this.theme_modal_open {
-                    this.file_menu_open = false;
-                    this.width_menu_open = false;
+                } else if this.open_font_picker.is_some() {
+                    this.close_font_picker(cx);
+                } else if this.file_menu_open
+                    || this.recent_submenu_open
+                    || this.width_menu_open
+                    || this.mode_menu_open
+                    || this.theme_modal_open
+                {
+                    this.close_menus();
                     this.theme_modal_open = false;
                     cx.notify();
                 } else if this.find_open {
@@ -1558,17 +2192,22 @@ impl Render for MarkItApp {
                     }
                 }
             }))
-            .child(titlebar::render_titlebar(self, window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .when(self.outline_open, |d| d.child(outline::render_outline(self, cx)))
-                    .child(main_area),
-            );
+            .child(titlebar::render_titlebar(self, window, cx));
+
+        if let Some(tab_bar) = titlebar::render_tab_bar(self, cx) {
+            root = root.child(tab_bar);
+        }
+
+        root = root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .when(self.outline_open, |d| d.child(outline::render_outline(self, cx)))
+                .child(main_area),
+        );
 
         if let Some(status) = &self.status {
             root = root.child(
@@ -1609,6 +2248,9 @@ impl Render for MarkItApp {
         }
         if self.width_menu_open {
             root = root.child(modals::render_width_menu(self, cx));
+        }
+        if self.mode_menu_open {
+            root = root.child(modals::render_mode_menu(self, cx));
         }
         if let Some(viewer) = &self.viewer {
             let overlay = viewer.render(
@@ -1652,9 +2294,26 @@ impl Render for MarkItApp {
                 },
                 |this, ev, _, cx| {
                     if let Some(v) = &this.viewer {
+                        let kind = match &v.source {
+                            LightboxSource::File(pic) => {
+                                ContextMenuKind::Picture(pic.clone(), false)
+                            }
+                            LightboxSource::Svg {
+                                image,
+                                svg_bytes,
+                                mermaid_source,
+                                ..
+                            } => ContextMenuKind::Mermaid {
+                                image: image.clone(),
+                                svg_bytes: svg_bytes.clone(),
+                                source: mermaid_source.clone(),
+                                natural_size: v.natural_size,
+                                allow_preview: false,
+                            },
+                        };
                         this.context_menu = Some(ContextMenuState {
                             position: ev.position,
-                            kind: ContextMenuKind::Picture(v.picture.clone(), false),
+                            kind,
                         });
                         cx.notify();
                     }
@@ -1663,7 +2322,8 @@ impl Render for MarkItApp {
             root = root.child(overlay);
         }
         if self.theme_modal_open {
-            root = root.child(modals::render_theme_modal(self, cx));
+            self.ensure_installed_fonts(window);
+            root = root.child(modals::render_theme_modal(self, window, cx));
         }
         if self.pending_unsaved.is_some() {
             root = root.child(modals::render_unsaved_modal(self, cx));
@@ -1695,41 +2355,41 @@ mod tests {
         });
 
         view.update_in(cx, |app, window, cx| {
-            assert_eq!(app.mode, ViewMode::Read);
+            assert_eq!(app.tab().mode, ViewMode::Read);
             assert!(app.outline_open);
-            assert_eq!(app.outline.len(), 2);
+            assert_eq!(app.tab().outline.len(), 2);
 
-            // Copy full document path via centered titlebar handler
             app.copy_document_path(cx);
 
-            // Switch to Edit -> outline stays available
-            app.toggle_edit_mode(window, cx);
-            assert_eq!(app.mode, ViewMode::Edit);
+            app.set_view_mode(ViewMode::Edit, window, cx);
+            assert_eq!(app.tab().mode, ViewMode::Edit);
             assert!(app.outline_open);
 
-            // Switch to Split -> outline stays available
             app.toggle_split_mode(window, cx);
-            assert_eq!(app.mode, ViewMode::Split);
-            assert!(app.outline_open);
+            assert_eq!(app.tab().mode, ViewMode::Split);
+            assert!(!app.settings.split_editor_left);
+            app.settings.split_ratio = 0.4;
+            app.toggle_split_swap(cx);
+            assert!(app.settings.split_editor_left);
+            assert!((app.settings.split_ratio - 0.6).abs() < 0.001);
 
-            // Toggle Split off -> returns to Edit
             app.toggle_split_mode(window, cx);
-            assert_eq!(app.mode, ViewMode::Edit);
+            assert_eq!(app.tab().mode, ViewMode::Edit);
 
-            // Theme switch updates ResolvedTheme with zero CSS parser
             app.settings.theme.preset = ThemePreset::Dark;
             app.apply_settings_change(cx);
             assert!(app.theme.is_dark);
 
-            // Simulate editor content change -> triggers debounced background re-parse
-            app.editor.update(cx, |ed, cx| {
+            let tab_id = app.tab().id;
+            app.tab().editor.update(cx, |ed, cx| {
                 ed.set_document("# 新标题\n\n## 新增子节\n\n### 第三级\n".to_owned(), cx);
                 cx.emit(EditorEvent::Changed);
             });
-            app.on_editor_changed(cx);
+            app.on_editor_changed(tab_id, cx);
         });
 
-        let expected_path = view.read_with(cx, |app, _| app.document.path.display().to_string());
+        let expected_path =
+            view.read_with(cx, |app, _| app.tab().document.path.display().to_string());
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()),
             Some(expected_path)
@@ -1739,50 +2399,98 @@ mod tests {
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            assert_eq!(app.outline.len(), 3);
-            assert_eq!(app.outline[0].text, "新标题");
-            assert_eq!(app.outline[2].text, "第三级");
+            assert_eq!(app.tab().outline.len(), 3);
+            assert_eq!(app.tab().outline[0].text, "新标题");
+            assert_eq!(app.tab().outline[2].text, "第三级");
         });
     }
 
     #[gpui::test]
-    fn open_uses_current_window_with_dirty_guard_and_new_spawns_window(cx: &mut TestAppContext) {
+    fn multi_tab_open_dedup_new_tab_dirty_close_and_new_window(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let file1 = dir.path().join("first.md");
         let file2 = dir.path().join("second.md");
         fs::write(&file1, "# First\n").unwrap();
         fs::write(&file2, "# Second\n").unwrap();
 
-        let (view, cx) = cx.add_window_view({
-            let file1 = file1.clone();
-            move |window, cx| MarkItApp::new_with_mode(Some(&file1), ViewMode::Read, window, cx)
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MarkItApp::new_with_mode(None, ViewMode::Read, window, cx)
         });
         view.update_in(cx, |app, window, cx| {
-            assert_eq!(app.document.name(), "first.md");
-            // Clean open loads into the SAME window
-            app.request_open_path(file2.clone(), window, cx);
-            assert_eq!(app.document.name(), "second.md");
-            assert!(app.pending_unsaved.is_none());
-        });
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            assert_eq!(cx.windows().len(), 1);
-        });
-
-        view.update_in(cx, |app, window, cx| {
-            // Dirty open asks for confirmation instead of overwriting or spawning a window
-            app.document.text.push_str("\n未保存更改");
-            assert!(app.document.dirty());
+            // Blank initial tab is reused when opening first file
+            assert_eq!(app.tabs.len(), 1);
             app.request_open_path(file1.clone(), window, cx);
-            assert!(matches!(app.pending_unsaved, Some(PendingAction::OpenPath(_))));
-            assert_eq!(app.document.name(), "second.md");
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.tab().document.name(), "first.md");
 
-            // Clicking 新建 spawns a new window in Edit mode
+            // Opening a second file creates a new tab in the same window
+            app.request_open_path(file2.clone(), window, cx);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.active_tab, 1);
+            assert_eq!(app.tab().document.name(), "second.md");
+
+            // Re-opening file1 switches to existing tab without duplicating
+            app.request_open_path(file1.clone(), window, cx);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.active_tab, 0);
+            assert_eq!(app.tab().document.name(), "first.md");
+
+            // Dirty tab close asks confirmation; clean background tab unaffected
+            app.tab_mut().document.text.push_str("\n未保存");
+            let first_id = app.tab().id;
+            app.request_close_tab_by_id(first_id, window, cx);
+            assert!(matches!(
+                app.pending_unsaved,
+                Some(PendingAction::CloseTab(id)) if id == first_id
+            ));
+            app.pending_unsaved = None;
+
+            // Closing window activates the dirty tab even if user switched away
+            app.activate_tab(1, Some(window), cx);
+            app.request_close_window(window, cx);
+            assert_eq!(app.active_tab, 0);
+            assert!(matches!(
+                app.pending_unsaved,
+                Some(PendingAction::CloseWindow)
+            ));
+            app.pending_unsaved = None;
+
+            // Ctrl+T adds a blank Edit tab in current window
+            app.new_tab_in_window(window, cx);
+            assert_eq!(app.tabs.len(), 3);
+            assert_eq!(app.tab().mode, ViewMode::Edit);
+
+            // Ctrl+N spawns an independent window
             app.request_new_document(window, cx);
         });
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert!(cx.windows().len() >= 2);
+        });
+    }
+
+    #[gpui::test]
+    fn recent_disable_clears_and_stops_recording(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recent.md");
+        fs::write(&file, "# Recent\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MarkItApp::new_with_mode(None, ViewMode::Read, window, cx)
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.request_open_path(file.clone(), window, cx);
+            assert_eq!(app.recent.paths.len(), 1);
+
+            app.clear_recent_files(cx);
+            assert!(app.recent.paths.is_empty());
+
+            app.toggle_recent_enabled(cx);
+            assert!(!app.settings.recent_enabled);
+
+            app.new_tab_in_window(window, cx);
+            app.load_file_into_tab(app.active_tab, &file, Some(window), cx);
+            assert!(app.recent.paths.is_empty());
         });
     }
 
@@ -1797,7 +2505,7 @@ mod tests {
         });
 
         view.update(cx, |app, cx| {
-            app.selection = DocSelection {
+            app.tab_mut().selection = DocSelection {
                 anchor: Some(crate::selection::DocPoint {
                     section_ix: 0,
                     segment_ix: 0,

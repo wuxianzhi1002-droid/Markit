@@ -41,6 +41,8 @@ pub struct Settings {
     pub content_width: f32,
     pub full_width: bool,
     pub split_ratio: f32,
+    pub split_editor_left: bool,
+    pub recent_enabled: bool,
     pub theme: ThemeConfig,
     pub pdf_custom_css_enabled: bool,
     #[serde(skip)]
@@ -55,6 +57,8 @@ impl Default for Settings {
             content_width: DEFAULT_CONTENT_WIDTH,
             full_width: false,
             split_ratio: DEFAULT_SPLIT_RATIO,
+            split_editor_left: false,
+            recent_enabled: true,
             theme: ThemeConfig::default(),
             pdf_custom_css_enabled: false,
             pdf_custom_css: String::new(),
@@ -129,6 +133,13 @@ impl Settings {
                     && let Some(legacy) = value.get("custom_css_enabled").and_then(Value::as_bool)
                 {
                     parsed.pdf_custom_css_enabled = legacy;
+                }
+                if parsed.theme.cjk_font.trim().is_empty()
+                    && parsed.theme.latin_font.trim().is_empty()
+                    && !parsed.theme.body_font.trim().is_empty()
+                {
+                    parsed.theme.cjk_font = parsed.theme.body_font.trim().to_owned();
+                    parsed.theme.body_font.clear();
                 }
                 parsed.dir = Some(root.clone());
                 settings = parsed;
@@ -229,8 +240,13 @@ mod tests {
         settings.content_width = 920.0;
         settings.full_width = true;
         settings.split_ratio = 0.38;
+        settings.split_editor_left = true;
+        settings.recent_enabled = false;
         settings.theme.preset = ThemePreset::Dark;
         settings.theme.body_size = 18.0;
+        settings.theme.cjk_font = "Microsoft YaHei UI".to_owned();
+        settings.theme.latin_font = "Segoe UI".to_owned();
+        settings.theme.mono_font = "Consolas".to_owned();
         settings.pdf_custom_css_enabled = true;
         settings.pdf_custom_css = "body { color: #333333; }\n".to_owned();
         settings.save()?;
@@ -240,8 +256,14 @@ mod tests {
         assert_eq!(reloaded.content_width, 920.0);
         assert!(reloaded.full_width);
         assert!((reloaded.split_ratio - 0.38).abs() < 0.001);
+        assert!(reloaded.split_editor_left);
+        assert!(!reloaded.recent_enabled);
         assert_eq!(reloaded.theme.preset, ThemePreset::Dark);
         assert_eq!(reloaded.theme.body_size, 18.0);
+        assert_eq!(reloaded.theme.code_size, 18.0);
+        assert_eq!(reloaded.theme.cjk_font, "Microsoft YaHei UI");
+        assert_eq!(reloaded.theme.latin_font, "Segoe UI");
+        assert_eq!(reloaded.theme.mono_font, "Consolas");
         assert!(reloaded.pdf_custom_css_enabled);
         assert_eq!(reloaded.pdf_custom_css, "body { color: #333333; }\n");
 
@@ -263,6 +285,8 @@ mod tests {
         let loaded = Settings::load(Some(dir.path().to_path_buf()));
         assert_eq!(loaded.content_width, MAX_CONTENT_WIDTH);
         assert_eq!(loaded.split_ratio, MIN_SPLIT_RATIO);
+        assert!(!loaded.split_editor_left);
+        assert!(loaded.recent_enabled);
         assert!(loaded.pdf_custom_css_enabled);
         Ok(())
     }

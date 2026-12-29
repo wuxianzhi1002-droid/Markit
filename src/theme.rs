@@ -1,4 +1,4 @@
-use gpui::{Hsla, SharedString, rgb, rgba};
+use gpui::{Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, SharedString, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BODY_SIZE: f32 = 16.0;
@@ -10,9 +10,6 @@ pub const MAX_LINE_HEIGHT: f32 = 2.20;
 pub const DEFAULT_PARAGRAPH_GAP: f32 = 14.0;
 pub const MIN_PARAGRAPH_GAP: f32 = 6.0;
 pub const MAX_PARAGRAPH_GAP: f32 = 28.0;
-pub const DEFAULT_CODE_SIZE: f32 = 14.0;
-pub const MIN_CODE_SIZE: f32 = 11.0;
-pub const MAX_CODE_SIZE: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +47,9 @@ pub struct ThemeConfig {
     pub line_height: f32,
     pub paragraph_gap: f32,
     pub code_size: f32,
+    pub cjk_font: String,
+    pub latin_font: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_font: String,
     pub mono_font: String,
     pub paper_bg: Option<String>,
@@ -67,7 +67,9 @@ impl Default for ThemeConfig {
             body_size: DEFAULT_BODY_SIZE,
             line_height: DEFAULT_LINE_HEIGHT,
             paragraph_gap: DEFAULT_PARAGRAPH_GAP,
-            code_size: DEFAULT_CODE_SIZE,
+            code_size: DEFAULT_BODY_SIZE,
+            cjk_font: String::new(),
+            latin_font: String::new(),
             body_font: String::new(),
             mono_font: String::new(),
             paper_bg: None,
@@ -100,12 +102,8 @@ impl ThemeConfig {
             MIN_PARAGRAPH_GAP,
             MAX_PARAGRAPH_GAP,
         );
-        self.code_size = clamp_finite(
-            self.code_size,
-            DEFAULT_CODE_SIZE,
-            MIN_CODE_SIZE,
-            MAX_CODE_SIZE,
-        );
+        // Code size is unified with body size.
+        self.code_size = self.body_size;
     }
 
     pub fn reset_colors(&mut self) {
@@ -277,16 +275,37 @@ impl ThemeConfig {
             code_bg_rgb = c;
         }
 
-        let body_font = if cfg.body_font.trim().is_empty() {
-            default_body_font()
+        let latin_trimmed = cfg.latin_font.trim();
+        let cjk_trimmed = if !cfg.cjk_font.trim().is_empty() {
+            cfg.cjk_font.trim()
+        } else if latin_trimmed.is_empty() && !cfg.body_font.trim().is_empty() {
+            cfg.body_font.trim()
         } else {
-            SharedString::from(cfg.body_font.trim().to_owned())
+            ""
         };
-        let mono_font = if cfg.mono_font.trim().is_empty() {
+        let mono_trimmed = cfg.mono_font.trim();
+
+        let (body_font, body_fallbacks) = match (latin_trimmed.is_empty(), cjk_trimmed.is_empty()) {
+            (false, false) => (
+                SharedString::from(latin_trimmed.to_owned()),
+                Some(FontFallbacks::from_fonts(vec![cjk_trimmed.to_owned()])),
+            ),
+            (true, false) => (SharedString::from(cjk_trimmed.to_owned()), None),
+            (false, true) => (SharedString::from(latin_trimmed.to_owned()), None),
+            (true, true) => (default_body_font(), None),
+        };
+        let mono_font = if mono_trimmed.is_empty() {
             default_mono_font()
         } else {
-            SharedString::from(cfg.mono_font.trim().to_owned())
+            SharedString::from(mono_trimmed.to_owned())
         };
+        let mono_fallbacks = (!cjk_trimmed.is_empty())
+            .then(|| FontFallbacks::from_fonts(vec![cjk_trimmed.to_owned()]));
+        let cjk_font = (!cjk_trimmed.is_empty()).then(|| SharedString::from(cjk_trimmed.to_owned()));
+        let latin_font =
+            (!latin_trimmed.is_empty()).then(|| SharedString::from(latin_trimmed.to_owned()));
+        let mono_font_choice =
+            (!mono_trimmed.is_empty()).then(|| SharedString::from(mono_trimmed.to_owned()));
 
         ResolvedTheme {
             is_dark,
@@ -326,11 +345,16 @@ impl ThemeConfig {
             quote_border: rgb(quote_border_rgb).into(),
             quote_border_rgb: u32_to_rgb(quote_border_rgb),
             body_font,
+            body_fallbacks,
             mono_font,
+            mono_fallbacks,
+            cjk_font,
+            latin_font,
+            mono_font_choice,
             body_size: cfg.body_size,
             line_height: cfg.line_height,
             paragraph_gap: cfg.paragraph_gap,
-            code_size: cfg.code_size,
+            code_size: cfg.body_size,
             syntax: SyntaxPalette::for_mode(is_dark),
         }
     }
@@ -439,12 +463,39 @@ pub struct ResolvedTheme {
     pub quote_border: Hsla,
     pub quote_border_rgb: [u8; 3],
     pub body_font: SharedString,
+    pub body_fallbacks: Option<FontFallbacks>,
     pub mono_font: SharedString,
+    pub mono_fallbacks: Option<FontFallbacks>,
+    pub cjk_font: Option<SharedString>,
+    pub latin_font: Option<SharedString>,
+    pub mono_font_choice: Option<SharedString>,
     pub body_size: f32,
     pub line_height: f32,
     pub paragraph_gap: f32,
     pub code_size: f32,
     pub syntax: SyntaxPalette,
+}
+
+impl ResolvedTheme {
+    pub fn body_font_spec(&self, weight: FontWeight, style: FontStyle) -> Font {
+        Font {
+            family: self.body_font.clone(),
+            features: FontFeatures::default(),
+            fallbacks: self.body_fallbacks.clone(),
+            weight,
+            style,
+        }
+    }
+
+    pub fn mono_font_spec(&self, weight: FontWeight, style: FontStyle) -> Font {
+        Font {
+            family: self.mono_font.clone(),
+            features: FontFeatures::default(),
+            fallbacks: self.mono_fallbacks.clone(),
+            weight,
+            style,
+        }
+    }
 }
 
 impl Default for ResolvedTheme {
@@ -536,19 +587,19 @@ mod tests {
         assert_eq!(resolved.body_size, MAX_BODY_SIZE);
         assert_eq!(resolved.line_height, MIN_LINE_HEIGHT);
         assert_eq!(resolved.paragraph_gap, DEFAULT_PARAGRAPH_GAP);
-        assert_eq!(resolved.code_size, MIN_CODE_SIZE);
+        assert_eq!(resolved.code_size, resolved.body_size);
         assert_eq!(resolved.paper_rgb, [0x11, 0x22, 0x33]);
     }
 
     #[test]
-    fn theme_config_roundtrips_via_json() {
+    fn theme_config_roundtrips_and_resolves_font_fallbacks() {
         let cfg = ThemeConfig {
             preset: ThemePreset::WarmPaper,
             body_size: 17.5,
             line_height: 1.75,
             paragraph_gap: 16.0,
-            code_size: 13.5,
-            body_font: "Microsoft YaHei UI".to_owned(),
+            cjk_font: "Microsoft YaHei UI".to_owned(),
+            latin_font: "Segoe UI".to_owned(),
             mono_font: "Cascadia Mono".to_owned(),
             accent_color: Some("#2f52a1".to_owned()),
             ..Default::default()
@@ -556,5 +607,45 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: ThemeConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(cfg, back);
+
+        // Both latin and cjk set -> latin primary, cjk fallback; mono inherits cjk fallback.
+        let both = back.resolve();
+        assert_eq!(both.body_font.as_ref(), "Segoe UI");
+        assert_eq!(
+            both.body_fallbacks.as_ref().map(|f| f.fallback_list()),
+            Some(&["Microsoft YaHei UI".to_owned()][..])
+        );
+        assert_eq!(both.mono_font.as_ref(), "Cascadia Mono");
+        assert_eq!(
+            both.mono_fallbacks.as_ref().map(|f| f.fallback_list()),
+            Some(&["Microsoft YaHei UI".to_owned()][..])
+        );
+        assert_eq!(both.code_size, both.body_size);
+
+        // Only cjk set -> cjk primary, no fallback.
+        let cjk_only = ThemeConfig {
+            cjk_font: "SimSun".to_owned(),
+            ..Default::default()
+        }
+        .resolve();
+        assert_eq!(cjk_only.body_font.as_ref(), "SimSun");
+        assert!(cjk_only.body_fallbacks.is_none());
+
+        // Only latin set -> latin primary, no fallback.
+        let latin_only = ThemeConfig {
+            latin_font: "Georgia".to_owned(),
+            ..Default::default()
+        }
+        .resolve();
+        assert_eq!(latin_only.body_font.as_ref(), "Georgia");
+        assert!(latin_only.body_fallbacks.is_none());
+        assert!(latin_only.mono_fallbacks.is_none());
+
+        // Legacy body_font migrates into cjk when new fields are empty.
+        let legacy: ThemeConfig = serde_json::from_str(r#"{"body_font":"KaiTi","code_size":11}"#).unwrap();
+        let resolved_legacy = legacy.resolve();
+        assert_eq!(resolved_legacy.body_font.as_ref(), "KaiTi");
+        assert_eq!(resolved_legacy.cjk_font.as_deref(), Some("KaiTi"));
+        assert_eq!(resolved_legacy.code_size, resolved_legacy.body_size);
     }
 }

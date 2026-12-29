@@ -214,10 +214,15 @@ jobs:
           - **Linux x86_64 安装包（Debian/Ubuntu）**：\`Markit-${VER}-linux-x86_64.deb\`（\`sudo apt install ./Markit-${VER}-linux-x86_64.deb\`，含桌面图标与 \`.md\` 关联）
           - **Linux x86_64 便携版**：\`Markit-${VER}-linux-x86_64.tar.gz\`（解压运行 \`./Markit\`，或执行 \`./install.sh\` 安装到 \`~/.local\`；支持 Wayland 与 X11，需 glibc 2.35+ 与 Vulkan/EGL 运行时）
 
-          ### 本版改进（v0.8.3）
-          - **新增 Linux x86_64 发布版本**：基于 \`ubuntu-22.04\`（glibc 2.35）构建并输出 \`.deb\` 与便携 \`.tar.gz\` 包，启用 Wayland 与 X11 双后端（wgpu 渲染）。
-          - **完善 Linux 桌面集成**：设置窗口 \`app_id = "markit"\` 与 X11 内嵌窗口图标，提供 \`.desktop\` 与 hicolor 多尺寸图标（128/256/512）以及 \`postinst\`/\`postrm\` 缓存刷新。
-          - **扩展 Linux PDF 导出浏览器探测**：支持 \`google-chrome\`、\`google-chrome-stable\`、\`microsoft-edge\`、\`chromium\`、\`chromium-browser\` 与 \`brave-browser\`。
+          ### 本版改进（v0.9.0）
+          - **多标签页**：打开单个文件时自动隐藏标签栏保持极简 34 px 顶栏，打开第 2 个文档起显示 28 px 标签条（未保存圆点、中键关闭、\`+\`、\`Ctrl+Tab\` / \`Ctrl+W\`）。打开文件优先切换已开标签或复用空白标签，否则在当前窗口新开标签；\`Ctrl+T\` 新建标签页，\`Ctrl+N\` 新建独立窗口。
+          - **纯图标工具栏与 110% 图标视觉缩放**：顶栏与菜单线性图标统一放大至 110%，目录使用 \`panel-left\`，悬停高亮并显示原生 Tooltip 名称与快捷键。
+          - **视图模式下拉菜单 & 左右分屏互换**：阅读 / 源码编辑 / 同步预览收进同一个图标下拉菜单；同步预览模式下右侧出现独立 \`⇄\` 互换按钮，一键切换「左预览 / 右源码」与「左源码 / 右预览」并持久化。
+          - **悬停式「最近打开 ›」子菜单**：支持清空全部最近记录，以及禁用 / 重新启用最近记录功能。
+          - **480 px 窄版外观与设置弹窗 + 本机字体选择 + 实时预览**：去除冗余说明文案，提供 4 套可视化主题色块卡片与顶部「恢复默认」；下方左右对齐「字体」（中文 / 西文 / 代码本机字体搜索选择器，支持 GPUI \`FontFallbacks\` 混排回退与 PDF 导出字体栈同步）与「字号」（正文字号 / 行高 / 段距，代码字号与正文字号统一）；内置全宽「阅读 / 源码」实时预览卡片。
+          - **纯 Rust Mermaid 原生渲染**：内置 \`mermaid-rs-renderer\`（无浏览器 / Node.js），支持图表与源码切换、点击黑罩看图器缩放平移、右键复制图片或源码以及 PDF 矢量 SVG 内联导出。
+          - **分平台文件关联**：Windows 支持无管理员权限 HKCU \`RegisteredApplications\` 注册并跳转默认应用设置（安装包亦补齐）；macOS \`Info.plist\` 补齐 Markdown UTI 声明；Linux \`.deb\` / \`install.sh\` 补齐 \`/usr/share/mime/packages/markit.xml\` 与 \`xdg-mime\` 设置入口。
+          - **自定义 CSS 文档**：新增 [docs/CUSTOM_CSS.md](https://github.com/wuxianzhi1002-droid/Markit/blob/main/docs/CUSTOM_CSS.md)，完整说明 PDF 导出 DOM 选择器并提供 4 套即贴即用打印模板。
 
           Windows / macOS 安装包未做商业代码签名。
           EOF
